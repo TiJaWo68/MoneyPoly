@@ -14,6 +14,7 @@ import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 import de.in.mp.finance.AccountType;
+import de.in.mp.loans.CreditTransaction;
 
 /**
  * Parser for the monthly Targobank "Finanzstatus", which doubles as account
@@ -175,6 +176,107 @@ public class TargobankStatementParser implements BankStatementParser {
             }
         }
         return null;
+    }
+
+    private static final Pattern TX_LINE_START = Pattern.compile("^(\\d{2})\\.(\\d{2})\\.?(?:\\s+[A-ZÄÖÜ]{2})?\\s+(.+)$");
+    private static final Pattern TX_TWO_TRAILING_AMOUNTS = Pattern.compile(
+            "([+-]?\\d{1,3}(?:\\.\\d{3})*,\\d{2}-?)\\s+([+-]?\\d{1,3}(?:\\.\\d{3})*,\\d{2}-?)$");
+    private static final Pattern TX_TRAILING_AMOUNT = Pattern.compile("([+-]?\\d{1,3}(?:\\.\\d{3})*,\\d{2}-?)$");
+    private static final Pattern ANY_IBAN = Pattern.compile("(?:IBAN:?\\s*)?(DE\\d{2}(?:\\s?\\d{4}){4}\\s?\\d{2})");
+
+    @Override
+    public List<CreditTransaction> parseCredits(String rawText) {
+        String text = StatementText.normalize(rawText);
+        Matcher period = PERIOD.matcher(text);
+        if (!period.find()) {
+            return List.of();
+        }
+        LocalDate closingDate = StatementText.parseDate(period.group(1));
+        List<String> lines = StatementText.lines(text).stream().map(TargobankStatementParser::cleanLine).toList();
+        int overviewEnd = indexOf(lines, OVERVIEW_END);
+        if (overviewEnd < 0) {
+            return List.of();
+        }
+
+        List<CreditTransaction> credits = new ArrayList<>();
+        LocalDate currentDate = null;
+        BigDecimal currentAmount = null;
+        StringBuilder blockText = new StringBuilder();
+
+        for (int i = overviewEnd + 1; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (line.isEmpty() || line.startsWith("Summe") || line.contains("ANFANGSSALDO")
+                    || line.contains("ENDSALDO") || line.startsWith("IBAN:") && currentDate == null) {
+                if (currentDate != null && currentAmount != null) {
+                    addCreditIfValid(credits, currentDate, currentAmount, blockText.toString());
+                    currentDate = null;
+                    currentAmount = null;
+                    blockText.setLength(0);
+                }
+                continue;
+            }
+            Matcher start = TX_LINE_START.matcher(line);
+            if (start.matches()) {
+                if (currentDate != null && currentAmount != null) {
+                    addCreditIfValid(credits, currentDate, currentAmount, blockText.toString());
+                }
+                int day = Integer.parseInt(start.group(1));
+                int month = Integer.parseInt(start.group(2));
+                int year = month > closingDate.getMonthValue() ? closingDate.getYear() - 1 : closingDate.getYear();
+                currentDate = LocalDate.of(year, month, day);
+                currentAmount = null;
+                blockText.setLength(0);
+
+                String rest = start.group(3).trim();
+                Matcher twoAmts = TX_TWO_TRAILING_AMOUNTS.matcher(rest);
+                if (twoAmts.find()) {
+                    currentAmount = parseSignedTargobankAmount(twoAmts.group(1));
+                    rest = rest.substring(0, twoAmts.start()).trim();
+                } else {
+                    Matcher amt = TX_TRAILING_AMOUNT.matcher(rest);
+                    if (amt.find()) {
+                        currentAmount = parseSignedTargobankAmount(amt.group(1));
+                        rest = rest.substring(0, amt.start()).trim();
+                    }
+                }
+                if (!rest.isEmpty()) {
+                    blockText.append(rest);
+                }
+            } else if (currentDate != null) {
+                Matcher amt = TX_TRAILING_AMOUNT.matcher(line);
+                if (currentAmount == null && amt.matches()) {
+                    currentAmount = parseSignedTargobankAmount(amt.group(1));
+                } else {
+                    if (!blockText.isEmpty()) {
+                        blockText.append(' ');
+                    }
+                    blockText.append(line);
+                }
+            }
+        }
+        if (currentDate != null && currentAmount != null) {
+            addCreditIfValid(credits, currentDate, currentAmount, blockText.toString());
+        }
+        return credits;
+    }
+
+    private static BigDecimal parseSignedTargobankAmount(String raw) {
+        String trimmed = raw.trim();
+        boolean negative = trimmed.startsWith("-") || trimmed.endsWith("-");
+        String clean = trimmed.replace("+", "").replace("-", "");
+        BigDecimal value = StatementText.parseAmount(clean).abs();
+        return negative ? value.negate() : value;
+    }
+
+    private static void addCreditIfValid(
+            List<CreditTransaction> credits, LocalDate date, BigDecimal amount, String rawBlock) {
+        if (amount == null || amount.signum() <= 0) {
+            return;
+        }
+        Matcher ibanMatcher = ANY_IBAN.matcher(rawBlock);
+        String senderIban = ibanMatcher.find() ? StatementText.stripSpaces(ibanMatcher.group(1)) : null;
+        String cleanPurpose = ANY_IBAN.matcher(rawBlock).replaceAll("").replaceAll("\\s+", " ").trim();
+        credits.add(new CreditTransaction(date, amount, senderIban, null, cleanPurpose, null));
     }
 
     private static int indexOf(List<String> lines, String prefix) {

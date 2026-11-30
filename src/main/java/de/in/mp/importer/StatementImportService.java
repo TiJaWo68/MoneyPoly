@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,6 +21,9 @@ import de.in.mp.finance.AccountSnapshotService;
 import de.in.mp.finance.AccountType;
 import de.in.mp.finance.SnapshotValue;
 import de.in.mp.importer.StatementMatch.MatchSource;
+import de.in.mp.loans.CreditTransaction;
+import de.in.mp.loans.LoanContract;
+import de.in.mp.loans.LoanRepaymentMatcherService;
 
 /**
  * Imports closing balances from bank statement PDFs.
@@ -42,6 +46,9 @@ public class StatementImportService {
     private final AccountRepository accountRepository;
     private final AccountSnapshotService snapshotService;
 
+    @Autowired(required = false)
+    private LoanRepaymentMatcherService loanRepaymentMatcherService;
+
     public StatementImportService(List<BankStatementParser> parsers, PdfTextExtractor textExtractor,
             AccountRepository accountRepository, AccountSnapshotService snapshotService) {
         this.parsers = parsers;
@@ -56,7 +63,17 @@ public class StatementImportService {
     }
 
     @Transactional(readOnly = true)
+    public StatementAnalysis analyzeWithCredits(String fileName, byte[] pdfBytes) {
+        return analyzeTextWithCredits(fileName, textExtractor.extract(pdfBytes));
+    }
+
+    @Transactional(readOnly = true)
     public List<StatementMatch> analyzeText(String fileName, String text) {
+        return analyzeTextWithCredits(fileName, text).accountMatches();
+    }
+
+    @Transactional(readOnly = true)
+    public StatementAnalysis analyzeTextWithCredits(String fileName, String text) {
         BankStatementParser parser = parsers.stream()
                 .filter(candidate -> candidate.supports(text))
                 .findFirst()
@@ -69,7 +86,66 @@ public class StatementImportService {
         for (StatementEntry entry : parser.parse(text)) {
             matches.add(resolve(fileName, entry, accounts));
         }
-        return matches;
+
+        List<CreditMatch> creditMatches = new ArrayList<>();
+        if (loanRepaymentMatcherService != null) {
+            List<LoanContract> activeContracts = loanRepaymentMatcherService.findActiveContracts();
+            for (CreditTransaction credit : parser.parseCredits(text)) {
+                LoanContract matched = loanRepaymentMatcherService
+                        .findUniqueMatch(credit, activeContracts)
+                        .orElse(null);
+                boolean alreadyRecorded = matched != null
+                        && loanRepaymentMatcherService.isAlreadyRecorded(matched.getId(), credit);
+                creditMatches.add(new CreditMatch(fileName, credit, matched, alreadyRecorded));
+            }
+        }
+        return new StatementAnalysis(matches, creditMatches);
+    }
+
+    public List<LoanContract> findSelectableLoanContracts() {
+        return loanRepaymentMatcherService != null
+                ? loanRepaymentMatcherService.findActiveContracts()
+                : List.of();
+    }
+
+    @Transactional
+    public ImportSummary applyWithCredits(
+            List<StatementAssignment> assignments, List<CreditAssignment> creditAssignments) {
+        int snapshots = apply(assignments);
+        int repayments = 0;
+        if (loanRepaymentMatcherService != null && creditAssignments != null && !creditAssignments.isEmpty()) {
+            Map<UUID, LoanContract> contractsById = new LinkedHashMap<>();
+            for (LoanContract c : loanRepaymentMatcherService.findActiveContracts()) {
+                contractsById.put(c.getId(), c);
+            }
+            for (CreditAssignment ca : creditAssignments) {
+                if (ca.loanContractId() == null) {
+                    continue;
+                }
+                LoanContract contract = contractsById.get(ca.loanContractId());
+                if (contract != null && loanRepaymentMatcherService.recordMatchedRepayment(
+                        contract, ca.transaction(), NOTE_PREFIX + ca.fileName())) {
+                    repayments++;
+                }
+            }
+        }
+        return new ImportSummary(snapshots, repayments);
+    }
+
+    public record StatementAnalysis(List<StatementMatch> accountMatches, List<CreditMatch> creditMatches) {
+    }
+
+    public record CreditMatch(
+            String fileName,
+            CreditTransaction transaction,
+            LoanContract matchedContract,
+            boolean alreadyRecorded) {
+    }
+
+    public record CreditAssignment(String fileName, CreditTransaction transaction, UUID loanContractId) {
+    }
+
+    public record ImportSummary(int snapshotsRecorded, int repaymentsRecorded) {
     }
 
     /**

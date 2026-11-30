@@ -12,11 +12,13 @@ import java.util.UUID;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
+import com.vaadin.flow.component.checkbox.Checkbox;
 import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.dialog.Dialog;
 import com.vaadin.flow.component.grid.ColumnTextAlign;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.GridVariant;
+import com.vaadin.flow.component.html.H4;
 import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.notification.Notification;
@@ -34,8 +36,14 @@ import de.in.mp.i18n.DateFormatter;
 import de.in.mp.i18n.MoneyFormatter;
 import de.in.mp.importer.StatementEntry;
 import de.in.mp.importer.StatementImportService;
+import de.in.mp.importer.StatementImportService.CreditAssignment;
+import de.in.mp.importer.StatementImportService.CreditMatch;
+import de.in.mp.importer.StatementImportService.ImportSummary;
+import de.in.mp.importer.StatementImportService.StatementAnalysis;
 import de.in.mp.importer.StatementImportService.StatementAssignment;
 import de.in.mp.importer.StatementMatch;
+import de.in.mp.loans.CreditTransaction;
+import de.in.mp.loans.LoanContract;
 
 /**
  * Upload of one or more bank statement PDFs with a preview of all detected
@@ -52,12 +60,17 @@ public class StatementImportDialog extends Dialog {
 
     private final Upload upload;
     private final Grid<PreviewRow> grid = new Grid<>();
+    private final H4 creditsTitle = new H4();
+    private final Grid<CreditPreviewRow> creditGrid = new Grid<>();
     private final Button importButton = new Button();
     private final Map<String, ByteArrayOutputStream> buffers = new HashMap<>();
     private final List<PreviewRow> rows = new ArrayList<>();
+    private final List<CreditPreviewRow> creditRows = new ArrayList<>();
 
     private List<Account> selectableAccounts = List.of();
+    private List<LoanContract> selectableContracts = List.of();
     private Map<UUID, Account> accountsById = Map.of();
+    private Map<UUID, LoanContract> contractsById = Map.of();
     private Runnable onImported;
 
     public StatementImportDialog(StatementImportService importService, AccountService accountService) {
@@ -78,6 +91,11 @@ public class StatementImportDialog extends Dialog {
         upload.addSucceededListener(event -> analyze(event.getFileName()));
 
         configureGrid();
+        configureCreditGrid();
+
+        creditsTitle.setText(getTranslation("finance.statement.credits.title"));
+        creditsTitle.setVisible(false);
+        creditGrid.setVisible(false);
 
         importButton.setText(getTranslation("finance.statement.button.import"));
         importButton.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
@@ -89,7 +107,8 @@ public class StatementImportDialog extends Dialog {
         actions.setJustifyContentMode(JustifyContentMode.END);
 
         VerticalLayout layout = new VerticalLayout(
-                new Paragraph(getTranslation("finance.statement.description")), upload, grid, actions);
+                new Paragraph(getTranslation("finance.statement.description")),
+                upload, grid, creditsTitle, creditGrid, actions);
         layout.setPadding(false);
         add(layout);
         setCloseOnEsc(true);
@@ -103,9 +122,18 @@ public class StatementImportDialog extends Dialog {
         selectableAccounts = AccountLabels.matrixOrder(all, accountsById).stream()
                 .filter(account -> account.getAccountType() != AccountType.INSTITUTION)
                 .toList();
+        selectableContracts = importService.findSelectableLoanContracts();
+        contractsById = new HashMap<>();
+        for (LoanContract c : selectableContracts) {
+            contractsById.put(c.getId(), c);
+        }
         buffers.clear();
         rows.clear();
+        creditRows.clear();
         grid.setItems(rows);
+        creditGrid.setItems(creditRows);
+        creditsTitle.setVisible(false);
+        creditGrid.setVisible(false);
         upload.clearFileList();
         updateImportButton();
         open();
@@ -123,9 +151,14 @@ public class StatementImportDialog extends Dialog {
             return;
         }
         rows.removeIf(row -> row.match.fileName().equals(fileName));
+        creditRows.removeIf(row -> row.match.fileName().equals(fileName));
         try {
-            for (StatementMatch match : importService.analyze(fileName, buffer.toByteArray())) {
+            StatementAnalysis analysis = importService.analyzeWithCredits(fileName, buffer.toByteArray());
+            for (StatementMatch match : analysis.accountMatches()) {
                 rows.add(new PreviewRow(match));
+            }
+            for (CreditMatch creditMatch : analysis.creditMatches()) {
+                creditRows.add(new CreditPreviewRow(creditMatch));
             }
         } catch (IllegalArgumentException exception) {
             Notification notification = Notification.show(
@@ -134,6 +167,10 @@ public class StatementImportDialog extends Dialog {
             notification.addThemeVariants(NotificationVariant.LUMO_ERROR);
         }
         grid.setItems(rows);
+        creditGrid.setItems(creditRows);
+        boolean hasCredits = !creditRows.isEmpty();
+        creditsTitle.setVisible(hasCredits);
+        creditGrid.setVisible(hasCredits);
         updateImportButton();
     }
 
@@ -197,7 +234,63 @@ public class StatementImportDialog extends Dialog {
     }
 
     private void updateImportButton() {
-        importButton.setEnabled(rows.stream().anyMatch(row -> row.accountId != null));
+        boolean hasAccount = rows.stream().anyMatch(row -> row.accountId != null);
+        boolean hasCredit = creditRows.stream().anyMatch(row -> row.selected && row.loanContractId != null);
+        importButton.setEnabled(hasAccount || hasCredit);
+    }
+
+    private void configureCreditGrid() {
+        creditGrid.addColumn(new ComponentRenderer<>(row -> {
+            Checkbox cb = new Checkbox(row.selected);
+            cb.setEnabled(!row.match.alreadyRecorded());
+            cb.addValueChangeListener(e -> {
+                row.selected = Boolean.TRUE.equals(e.getValue());
+                updateImportButton();
+            });
+            return cb;
+        })).setHeader(getTranslation("finance.statement.credits.column.apply")).setAutoWidth(true).setFlexGrow(0);
+
+        creditGrid.addColumn(row -> DateFormatter.format(row.tx().bookingDate(), locale()))
+                .setHeader(getTranslation("finance.balance.field.date"))
+                .setAutoWidth(true);
+        creditGrid.addColumn(row -> formatMoney(row.tx().amount()))
+                .setHeader(getTranslation("finance.statement.credits.column.amount"))
+                .setTextAlign(ColumnTextAlign.END).setAutoWidth(true);
+        creditGrid.addColumn(row -> row.tx().senderIban() != null ? row.tx().senderIban() : "—")
+                .setHeader(getTranslation("finance.statement.credits.column.iban"))
+                .setAutoWidth(true);
+        creditGrid.addColumn(row -> row.tx().purpose() != null ? row.tx().purpose() : "")
+                .setHeader(getTranslation("finance.statement.credits.column.purpose"))
+                .setFlexGrow(1);
+        creditGrid.addColumn(new ComponentRenderer<>(row -> {
+            ComboBox<LoanContract> box = new ComboBox<>();
+            box.setItems(selectableContracts);
+            box.setItemLabelGenerator(LoanContract::getDesignation);
+            box.setPlaceholder(getTranslation("finance.statement.credits.placeholder"));
+            box.setClearButtonVisible(true);
+            box.setWidthFull();
+            if (row.loanContractId != null) {
+                box.setValue(contractsById.get(row.loanContractId));
+            }
+            if (row.match.alreadyRecorded()) {
+                box.setEnabled(false);
+                box.setHelperText(getTranslation("finance.statement.credits.already-recorded"));
+            } else if (row.match.matchedContract() != null) {
+                box.setHelperText(getTranslation("finance.statement.credits.auto-matched"));
+            }
+            box.addValueChangeListener(e -> {
+                row.loanContractId = e.getValue() == null ? null : e.getValue().getId();
+                if (row.loanContractId != null && !row.match.alreadyRecorded()) {
+                    row.selected = true;
+                    creditGrid.getDataProvider().refreshItem(row);
+                }
+                updateImportButton();
+            });
+            return box;
+        })).setHeader(getTranslation("finance.statement.credits.column.contract")).setWidth("250px");
+
+        creditGrid.addThemeVariants(GridVariant.LUMO_ROW_STRIPES, GridVariant.LUMO_COMPACT);
+        creditGrid.setAllRowsVisible(true);
     }
 
     private void executeImport() {
@@ -205,18 +298,24 @@ public class StatementImportDialog extends Dialog {
                 .filter(row -> row.accountId != null)
                 .map(row -> new StatementAssignment(row.match.fileName(), row.entry(), row.accountId))
                 .toList();
+        List<CreditAssignment> creditAssignments = creditRows.stream()
+                .filter(row -> row.selected && row.loanContractId != null && !row.match.alreadyRecorded())
+                .map(row -> new CreditAssignment(row.match.fileName(), row.tx(), row.loanContractId))
+                .toList();
         try {
-            int recorded = importService.apply(assignments);
+            ImportSummary summary = importService.applyWithCredits(assignments, creditAssignments);
             long skipped = rows.size() - assignments.size();
-            Notification notification = Notification.show(
-                    getTranslation("finance.statement.notification.imported", recorded, skipped), 5000,
-                    Notification.Position.BOTTOM_START);
+            String msg = summary.repaymentsRecorded() > 0
+                    ? getTranslation("finance.statement.notification.imported-with-repayments",
+                            summary.snapshotsRecorded(), skipped, summary.repaymentsRecorded())
+                    : getTranslation("finance.statement.notification.imported", summary.snapshotsRecorded(), skipped);
+            Notification notification = Notification.show(msg, 5000, Notification.Position.BOTTOM_START);
             notification.addThemeVariants(NotificationVariant.LUMO_SUCCESS);
             close();
             if (onImported != null) {
                 onImported.run();
             }
-        } catch (IllegalArgumentException exception) {
+        } catch (RuntimeException exception) {
             Notification.show(getTranslation("finance.notification.error", exception.getMessage()), 6000,
                     Notification.Position.MIDDLE);
         }
@@ -254,6 +353,22 @@ public class StatementImportDialog extends Dialog {
 
         private StatementEntry entry() {
             return match.entry();
+        }
+    }
+
+    private static final class CreditPreviewRow {
+        private final CreditMatch match;
+        private UUID loanContractId;
+        private boolean selected;
+
+        private CreditPreviewRow(CreditMatch match) {
+            this.match = match;
+            this.loanContractId = match.matchedContract() != null ? match.matchedContract().getId() : null;
+            this.selected = match.matchedContract() != null && !match.alreadyRecorded();
+        }
+
+        private CreditTransaction tx() {
+            return match.transaction();
         }
     }
 }

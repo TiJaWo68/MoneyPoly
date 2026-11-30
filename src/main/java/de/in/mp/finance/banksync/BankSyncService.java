@@ -40,6 +40,9 @@ import de.in.mp.finance.FlowType;
 import de.in.mp.finance.Household;
 import de.in.mp.finance.HouseholdService;
 import de.in.mp.finance.SnapshotValue;
+import de.in.mp.loans.CreditTransaction;
+import de.in.mp.loans.LoanContract;
+import de.in.mp.loans.LoanRepaymentMatcherService;
 
 /**
  * Orchestrates read-only Open-Banking connections, encrypted session storage,
@@ -64,6 +67,9 @@ public class BankSyncService {
     private final Map<String, BankSyncProvider> providersById;
     private final HouseholdService householdService;
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @Autowired(required = false)
+    private LoanRepaymentMatcherService loanRepaymentMatcherService;
 
     public BankSyncService(
             BankConnectionRepository connectionRepository,
@@ -457,9 +463,15 @@ public class BankSyncService {
 
         BigDecimal inflow = BigDecimal.ZERO;
         BigDecimal outflow = BigDecimal.ZERO;
+        List<LoanContract> activeLoans = loanRepaymentMatcherService != null
+                ? loanRepaymentMatcherService.findActiveContracts()
+                : List.of();
         for (ExternalTransaction tx : deduplicated) {
             if (tx.amount() == null || tx.amount().signum() == 0) {
                 continue;
+            }
+            if (tx.amount().signum() > 0 && tx.bookingDate() != null && !activeLoans.isEmpty()) {
+                matchAndRecordLoanRepayment(account, tx, activeLoans);
             }
             if (isInternalOrSavingsTransit(tx, rules, householdOtherIbans)) {
                 continue;
@@ -471,6 +483,20 @@ public class BankSyncService {
             }
         }
         return new MonthlyFlows(inflow, outflow);
+    }
+
+    private void matchAndRecordLoanRepayment(
+            Account account, ExternalTransaction tx, List<LoanContract> activeLoans) {
+        try {
+            CreditTransaction credit = new CreditTransaction(
+                    tx.bookingDate(), tx.amount(), tx.counterpartyIban(),
+                    tx.counterpartyName(), tx.purpose(), tx.externalTransactionId());
+            loanRepaymentMatcherService.findUniqueMatch(credit, activeLoans)
+                    .ifPresent(contract -> loanRepaymentMatcherService.recordMatchedRepayment(
+                            contract, credit, "Bank-Sync: " + account.getName()));
+        } catch (RuntimeException ex) {
+            LOG.warn("Could not auto-record loan repayment on account {}: {}", account.getName(), ex.getMessage());
+        }
     }
 
     /**

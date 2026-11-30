@@ -11,6 +11,7 @@ import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 import de.in.mp.finance.AccountType;
+import de.in.mp.loans.CreditTransaction;
 
 /**
  * Parser for monthly C24 Bank statements ("Kontoauszug MM/YYYY").
@@ -149,6 +150,98 @@ public class C24StatementParser implements BankStatementParser {
     private static AccountType suggestType(String product) {
         String lower = product.toLowerCase(Locale.ROOT);
         return SAVINGS_MARKERS.stream().anyMatch(lower::contains) ? AccountType.SAVINGS : AccountType.CHECKING;
+    }
+
+    private static final Pattern TX_START = Pattern.compile("^(\\d{2})\\.(\\d{2})\\.(\\d{2}\\.\\d{2}\\.)?(.*)$");
+    private static final Pattern TX_AMOUNT = Pattern.compile("([+-]\\s*\\d{1,3}(?:\\.\\d{3})*,\\d{2})\\s*€$");
+    private static final Pattern ANY_IBAN = Pattern.compile("(?:IBAN:?\\s*)?(DE\\d{2}(?:\\s?\\d{4}){4}\\s?\\d{2})");
+
+    @Override
+    public List<CreditTransaction> parseCredits(String rawText) {
+        String text = StatementText.normalize(rawText);
+        Matcher period = PERIOD.matcher(text);
+        if (!period.find()) {
+            return List.of();
+        }
+        LocalDate closingDate = StatementText.parseDate(period.group(2));
+        List<String> lines = StatementText.lines(text);
+
+        int startIdx = -1;
+        int endIdx = lines.size();
+        for (int i = 0; i < lines.size(); i++) {
+            String l = lines.get(i).trim();
+            if (startIdx < 0 && l.startsWith("Transaktionsübersicht")) {
+                startIdx = i + 1;
+            } else if (startIdx >= 0 && l.startsWith("Zusammenfassung")) {
+                endIdx = i;
+                break;
+            }
+        }
+        if (startIdx < 0) {
+            return List.of();
+        }
+
+        List<CreditTransaction> credits = new ArrayList<>();
+        LocalDate currentDate = null;
+        StringBuilder blockText = new StringBuilder();
+
+        for (int i = startIdx; i < endIdx; i++) {
+            String line = lines.get(i).trim();
+            if (line.isEmpty() || line.startsWith("BuchungValuta") || line.startsWith("Seite ")) {
+                continue;
+            }
+            Matcher txStart = TX_START.matcher(line);
+            if (txStart.matches()) {
+                currentDate = resolveDate(
+                        Integer.parseInt(txStart.group(1)),
+                        Integer.parseInt(txStart.group(2)),
+                        closingDate);
+                blockText.setLength(0);
+                line = txStart.group(4).trim();
+            }
+            if (currentDate == null) {
+                continue;
+            }
+            Matcher amtMatcher = TX_AMOUNT.matcher(line);
+            if (amtMatcher.find()) {
+                String prefix = line.substring(0, amtMatcher.start()).trim();
+                if (!prefix.isEmpty()) {
+                    appendToken(blockText, prefix);
+                }
+                BigDecimal amount = StatementText.parseAmount(amtMatcher.group(1).replace(" ", ""));
+                if (amount.signum() > 0) {
+                    String fullBlock = blockText.toString().trim();
+                    String senderIban = extractAnyIban(fullBlock);
+                    String cleanPurpose = ANY_IBAN.matcher(fullBlock).replaceAll("").replaceAll("\\s+", " ").trim();
+                    if (senderIban != null || !cleanPurpose.equalsIgnoreCase("Zinsen")) {
+                        credits.add(new CreditTransaction(
+                                currentDate, amount, senderIban, null, cleanPurpose, null));
+                    }
+                }
+                currentDate = null;
+                blockText.setLength(0);
+            } else if (!line.isEmpty()) {
+                appendToken(blockText, line);
+            }
+        }
+        return credits;
+    }
+
+    private static LocalDate resolveDate(int day, int month, LocalDate closingDate) {
+        int year = month > closingDate.getMonthValue() ? closingDate.getYear() - 1 : closingDate.getYear();
+        return LocalDate.of(year, month, day);
+    }
+
+    private static void appendToken(StringBuilder sb, String token) {
+        if (!sb.isEmpty()) {
+            sb.append(' ');
+        }
+        sb.append(token);
+    }
+
+    private static String extractAnyIban(String text) {
+        Matcher m = ANY_IBAN.matcher(text);
+        return m.find() ? StatementText.stripSpaces(m.group(1)) : null;
     }
 
     private static BigDecimal abs(BigDecimal value) {

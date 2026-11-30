@@ -53,6 +53,9 @@ public class LoanRepayment {
     @Column(name = "notes", length = 255)
     private String notes;
 
+    @Column(name = "external_fingerprint", length = 255)
+    private String externalFingerprint;
+
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private OffsetDateTime createdAt;
 
@@ -130,5 +133,13 @@ public class LoanRepayment {
 
     public OffsetDateTime getCreatedAt() {
         return createdAt;
+    }
+
+    public String getExternalFingerprint() {
+        return externalFingerprint;
+    }
+
+    public void setExternalFingerprint(String externalFingerprint) {
+        this.externalFingerprint = externalFingerprint;
     }
 }

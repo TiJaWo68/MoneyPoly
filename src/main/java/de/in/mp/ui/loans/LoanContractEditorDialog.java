@@ -45,6 +45,8 @@ public class LoanContractEditorDialog extends Dialog {
     private final BigDecimalField initialRepaid = new BigDecimalField();
     private final BigDecimalField annualInterestRate = new BigDecimalField();
     private final DatePicker startDate = new DatePicker();
+    private final TextField repaymentIban = new TextField();
+    private final TextField repaymentPurposePattern = new TextField();
     private final TextArea notes = new TextArea();
 
     private final Button saveButton = new Button();
@@ -67,7 +69,7 @@ public class LoanContractEditorDialog extends Dialog {
         cancelButton.addClickListener(event -> close());
 
         FormLayout form = new FormLayout(designation, debtors, newDebtorButton, originalAmount, initialRepaid,
-                annualInterestRate, startDate, notes);
+                annualInterestRate, startDate, repaymentIban, repaymentPurposePattern, notes);
         form.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
 
         HorizontalLayout actions = new HorizontalLayout(cancelButton, saveButton);
@@ -106,6 +108,10 @@ public class LoanContractEditorDialog extends Dialog {
         initialRepaid.setLabel(getTranslation("loans.editor.field.initial-repaid"));
         annualInterestRate.setLabel(getTranslation("loans.editor.field.annual-interest-rate"));
         startDate.setLabel(getTranslation("loans.editor.field.start-date"));
+        repaymentIban.setLabel(getTranslation("loans.editor.field.repayment-iban"));
+        repaymentIban.setHelperText(getTranslation("loans.editor.hint.repayment-iban"));
+        repaymentPurposePattern.setLabel(getTranslation("loans.editor.field.repayment-purpose"));
+        repaymentPurposePattern.setHelperText(getTranslation("loans.editor.hint.repayment-purpose"));
         notes.setLabel(getTranslation("loans.editor.field.notes"));
         saveButton.setText(getTranslation("loans.editor.button.save"));
         cancelButton.setText(getTranslation("loans.editor.button.cancel"));
@@ -137,6 +143,12 @@ public class LoanContractEditorDialog extends Dialog {
         binder.forField(startDate)
                 .asRequired(getTranslation("loans.editor.error.start-date-required"))
                 .bind(LoanContract::getStartDate, LoanContract::setStartDate);
+
+        binder.forField(repaymentIban)
+                .bind(LoanContract::getRepaymentIban, LoanContract::setRepaymentIban);
+
+        binder.forField(repaymentPurposePattern)
+                .bind(LoanContract::getRepaymentPurposePattern, LoanContract::setRepaymentPurposePattern);
 
         binder.forField(notes)
                 .bind(LoanContract::getNotes, LoanContract::setNotes);

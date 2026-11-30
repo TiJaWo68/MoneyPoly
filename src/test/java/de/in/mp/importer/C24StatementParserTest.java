@@ -113,4 +113,43 @@ class C24StatementParserTest {
         assertThatThrownBy(() -> parser.parse("C24 Bank GmbH\nKontostand 1,00 €"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void parsesIncomingCreditsWithSenderIbanAndPurpose() {
+        String statement = """
+                Max Mustermann
+                Musterweg 1
+                12345 Musterstadt
+                C24 Smartkonto
+                Girokonto
+                IBAN: DE02120300000000202051
+                BIC: DEFFDEFFXXX
+                Kontoauszug 11/2026
+                01.11.2026 - 30.11.2026
+                Kontostand 1.500,00 €
+                Transaktionsübersicht
+                BuchungValutaTransaktionsinformationBetrag
+                15.11.15.11.Überweisung Erika Mustermann
+                IBAN: DE99 8888 7777 6666 5555 44
+                Tilgung Darlehen November
+                +350,00 €
+                20.11.20.11.Lastschrift Strom
+                -120,00 €
+                30.11.30.11.Zinsen
+                +2,10 €
+                Zusammenfassung
+                Startsaldo1.267,90 €
+                Kontobelastungen-120,00 €
+                Kontogutschriften+352,10 €
+                Endsaldo1.500,00 €
+                C24 Bank GmbH
+                """;
+
+        var credits = parser.parseCredits(statement);
+        assertThat(credits).hasSize(1);
+        assertThat(credits.get(0).bookingDate()).isEqualTo(LocalDate.of(2026, 11, 15));
+        assertThat(credits.get(0).amount()).isEqualByComparingTo("350.00");
+        assertThat(credits.get(0).senderIban()).isEqualTo("DE99888877776666555544");
+        assertThat(credits.get(0).purpose()).contains("Tilgung Darlehen November");
+    }
 }

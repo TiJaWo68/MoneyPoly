@@ -13,4 +13,6 @@ public interface LoanRepaymentRepository extends JpaRepository<LoanRepayment, UU
     List<LoanRepayment> findByLoanContractIdOrderByRepaymentDateAsc(UUID loanContractId);
 
     List<LoanRepayment> findAllByOrderByRepaymentDateDesc();
+
+    boolean existsByLoanContractIdAndExternalFingerprint(UUID loanContractId, String externalFingerprint);
 }

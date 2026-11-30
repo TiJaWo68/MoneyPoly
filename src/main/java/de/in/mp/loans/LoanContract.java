@@ -56,6 +56,12 @@ public class LoanContract {
     @Column(name = "notes", length = 255)
     private String notes;
 
+    @Column(name = "repayment_iban", length = 255)
+    private String repaymentIban;
+
+    @Column(name = "repayment_purpose_pattern", length = 255)
+    private String repaymentPurposePattern;
+
     @ElementCollection(fetch = FetchType.EAGER)
     @CollectionTable(name = "loan_contract_person", joinColumns = @JoinColumn(name = "loan_contract_id"))
     @Column(name = "person_id", nullable = false)
@@ -139,5 +145,21 @@ public class LoanContract {
 
     public void setDebtorIds(Set<UUID> debtorIds) {
         this.debtorIds = debtorIds;
+    }
+
+    public String getRepaymentIban() {
+        return repaymentIban;
+    }
+
+    public void setRepaymentIban(String repaymentIban) {
+        this.repaymentIban = repaymentIban;
+    }
+
+    public String getRepaymentPurposePattern() {
+        return repaymentPurposePattern;
+    }
+
+    public void setRepaymentPurposePattern(String repaymentPurposePattern) {
+        this.repaymentPurposePattern = repaymentPurposePattern;
     }
 }

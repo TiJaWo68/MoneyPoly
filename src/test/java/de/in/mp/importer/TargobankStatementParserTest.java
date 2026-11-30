@@ -125,4 +125,40 @@ class TargobankStatementParserTest {
         assertThat(entries.get(1).accountLabel()).isEqualTo("DOPPELZINS SPARBUCH");
         assertThat(entries.get(1).closingBalance()).isEqualByComparingTo("9876.54");
     }
+
+    @Test
+    void parsesIncomingCreditsWithSenderIbanAndPurpose() {
+        String statement = CURRENT_LAYOUT.replace(
+                "IBAN: DE99999999990000000001",
+                """
+                        15.10. DO Gutschrift Überweisung Tilgung Darlehen 450,00
+                        IBAN: DE99999999990000000001
+                        18.10. SO Lastschrift Miete 800,00-
+                        """);
+
+        var credits = parser.parseCredits(statement);
+        assertThat(credits).hasSize(1);
+        assertThat(credits.get(0).bookingDate()).isEqualTo(LocalDate.of(2026, 10, 15));
+        assertThat(credits.get(0).amount()).isEqualByComparingTo("450.00");
+        assertThat(credits.get(0).senderIban()).isEqualTo("DE99999999990000000001");
+        assertThat(credits.get(0).purpose()).contains("Tilgung Darlehen");
+    }
+
+    @Test
+    void parsesTargobankCreditWithoutSenderIbanAndWithRunningBalanceColumn() {
+        String statement = CURRENT_LAYOUT.replace(
+                "IBAN: DE99999999990000000001",
+                """
+                        02.10. FR GUTSCHRIFT 5.000,00 17.304,29
+                        Max und Erika Mustermann
+                        Auto Anzahlung
+                        """);
+
+        var credits = parser.parseCredits(statement);
+        assertThat(credits).hasSize(1);
+        assertThat(credits.get(0).bookingDate()).isEqualTo(LocalDate.of(2026, 10, 2));
+        assertThat(credits.get(0).amount()).isEqualByComparingTo("5000.00");
+        assertThat(credits.get(0).senderIban()).isNull();
+        assertThat(credits.get(0).purpose()).contains("Max und Erika Mustermann").contains("Auto Anzahlung");
+    }
 }
