@@ -11,8 +11,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.vaadin.flow.component.ClientCallable;
+import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
@@ -54,9 +62,15 @@ import de.in.mp.ui.GridActionButton;
 @SuppressWarnings("removal")
 public class PhotoReadingImportDialog extends Dialog {
 
+    private static final Logger log = LoggerFactory.getLogger(PhotoReadingImportDialog.class);
     private static final int MAX_FILES = 20;
     private static final int HINT_MAX_LENGTH = 255;
     private static final double HIGH_CONFIDENCE_THRESHOLD = 0.85;
+    private static final ExecutorService ANALYSIS_EXECUTOR = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "vision-meter-worker");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final String PASTE_LISTENER_INSTALL_JS = """
             const host = $0;
@@ -163,6 +177,7 @@ public class PhotoReadingImportDialog extends Dialog {
 
     private final Map<String, ByteArrayOutputStream> buffers = new HashMap<>();
     private final List<ReviewRow> rows = new ArrayList<>();
+    private final AtomicInteger pendingAnalyses = new AtomicInteger(0);
 
     private List<Meter> activeMeters = List.of();
     private Map<UUID, Meter> metersById = Map.of();
@@ -323,34 +338,145 @@ public class PhotoReadingImportDialog extends Dialog {
             return;
         }
         String effectiveMime = (mimeType == null || mimeType.isBlank()) ? "image/jpeg" : mimeType;
-        String dataUri = "data:" + effectiveMime + ";base64," + Base64.getEncoder().encodeToString(bytes);
         Optional<LocalDate> exifDate = ExifDateExtractor.extractCaptureDate(bytes);
+        MeterReadingPhotoService.CompressedImage compressed =
+                MeterReadingPhotoService.compressImage(bytes, effectiveMime);
+        byte[] aiBytes = compressed.bytes();
+        String aiMime = compressed.mimeType();
+        String dataUri = "data:" + aiMime + ";base64," + Base64.getEncoder().encodeToString(aiBytes);
+
+        UI ui = UI.getCurrent();
+        if (ui != null && com.vaadin.flow.server.VaadinService.getCurrent() != null) {
+            ReviewRow pending = new ReviewRow(
+                    fileName, aiMime, aiBytes, dataUri, null, exifDate.orElse(LocalDate.now()),
+                    null, false, 0.0, getTranslation("energy.photo.analyzing"));
+            rows.add(pending);
+            refreshGrid();
+            if (pendingAnalyses.incrementAndGet() == 1) {
+                ui.setPollInterval(500);
+            }
+
+            CompletableFuture.runAsync(() -> {
+                try {
+                    List<ExtractedMeterReading> extracted = visionMeterClient.extractReadings(
+                            config, aiBytes, aiMime, exifDate.orElse(null), activeMeters, latestValuesByMeter);
+                    ui.access(() -> {
+                        replaceRowWithResult(pending, fileName, aiMime, aiBytes, dataUri, exifDate, extracted);
+                        if (pendingAnalyses.decrementAndGet() <= 0) {
+                            pendingAnalyses.set(0);
+                            ui.setPollInterval(-1);
+                        }
+                    });
+                } catch (RuntimeException exception) {
+                    log.warn("Vision analysis failed for {}: {}", fileName, exception.getMessage());
+                    ui.access(() -> {
+                        replaceRowWithError(pending, fileName, exception.getMessage());
+                        if (pendingAnalyses.decrementAndGet() <= 0) {
+                            pendingAnalyses.set(0);
+                            ui.setPollInterval(-1);
+                        }
+                    });
+                }
+            }, ANALYSIS_EXECUTOR);
+            return;
+        }
 
         try {
             List<ExtractedMeterReading> extracted = visionMeterClient.extractReadings(
-                    config, bytes, effectiveMime, exifDate.orElse(null), activeMeters, latestValuesByMeter);
-            if (extracted.isEmpty()) {
-                rows.add(new ReviewRow(
-                        fileName, effectiveMime, bytes, dataUri, null, exifDate.orElse(LocalDate.now()),
-                        null, false, 0.0, getTranslation("energy.photo.no-match")));
-            } else {
-                for (ExtractedMeterReading candidate : extracted) {
-                    Meter matched = candidate.meterId() == null ? null : metersById.get(candidate.meterId());
-                    BigDecimal normalized = ExtractedMeterReading.normalizeForMeter(
-                            candidate.value(), candidate.unit(), matched);
-                    LocalDate date = candidate.readingDate() != null
-                            ? candidate.readingDate()
-                            : exifDate.orElse(LocalDate.now());
-                    rows.add(new ReviewRow(
-                            fileName, effectiveMime, bytes, dataUri, matched, date, normalized,
-                            candidate.delta(), candidate.confidence(), candidate.sourceHint()));
-                }
-            }
+                    config, aiBytes, aiMime, exifDate.orElse(null), activeMeters, latestValuesByMeter);
+            appendExtractedRows(fileName, aiMime, aiBytes, dataUri, exifDate, extracted);
             refreshGrid();
         } catch (RuntimeException exception) {
+            rows.add(new ReviewRow(
+                    fileName, aiMime, aiBytes, dataUri, null, exifDate.orElse(LocalDate.now()),
+                    null, false, 0.0,
+                    getTranslation("energy.photo.analysis-failed", shortenError(exception.getMessage()))));
+            refreshGrid();
             Notification.show(getTranslation("energy.photo.error.analysis", fileName, exception.getMessage()),
                     5000, Notification.Position.MIDDLE);
         }
+    }
+
+    private void replaceRowWithResult(
+            ReviewRow pending,
+            String fileName,
+            String mimeType,
+            byte[] bytes,
+            String dataUri,
+            Optional<LocalDate> exifDate,
+            List<ExtractedMeterReading> extracted) {
+        int idx = rows.indexOf(pending);
+        if (idx < 0) {
+            return;
+        }
+        rows.remove(idx);
+        List<ReviewRow> added = buildExtractedRows(fileName, mimeType, bytes, dataUri, exifDate, extracted);
+        rows.addAll(idx, added);
+        refreshGrid();
+    }
+
+    private void replaceRowWithError(ReviewRow pending, String fileName, String message) {
+        int idx = rows.indexOf(pending);
+        if (idx < 0) {
+            return;
+        }
+        rows.set(idx, new ReviewRow(
+                pending.fileName, pending.mimeType, pending.rawBytes, pending.dataUri, null,
+                pending.readingDate, null, false, 0.0,
+                getTranslation("energy.photo.analysis-failed", shortenError(message))));
+        refreshGrid();
+        Notification.show(getTranslation("energy.photo.error.analysis", fileName, message),
+                5000, Notification.Position.MIDDLE);
+    }
+
+    private void appendExtractedRows(
+            String fileName,
+            String mimeType,
+            byte[] bytes,
+            String dataUri,
+            Optional<LocalDate> exifDate,
+            List<ExtractedMeterReading> extracted) {
+        rows.addAll(buildExtractedRows(fileName, mimeType, bytes, dataUri, exifDate, extracted));
+    }
+
+    private List<ReviewRow> buildExtractedRows(
+            String fileName,
+            String mimeType,
+            byte[] bytes,
+            String dataUri,
+            Optional<LocalDate> exifDate,
+            List<ExtractedMeterReading> extracted) {
+        if (extracted.isEmpty()) {
+            return List.of(new ReviewRow(
+                    fileName, mimeType, bytes, dataUri, null, exifDate.orElse(LocalDate.now()),
+                    null, false, 0.0, getTranslation("energy.photo.no-match")));
+        }
+        List<ReviewRow> result = new java.util.ArrayList<>();
+        for (ExtractedMeterReading candidate : extracted) {
+            Meter matched = candidate.meterId() == null ? null : metersById.get(candidate.meterId());
+            BigDecimal normalized = ExtractedMeterReading.normalizeForMeter(
+                    candidate.value(), candidate.unit(), matched);
+            LocalDate date = candidate.readingDate() != null
+                    ? candidate.readingDate()
+                    : exifDate.orElse(LocalDate.now());
+            result.add(new ReviewRow(
+                    fileName, mimeType, bytes, dataUri, matched, date, normalized,
+                    candidate.delta(), candidate.confidence(), candidate.sourceHint()));
+        }
+        return result;
+    }
+
+    private void retryRow(ReviewRow failedRow) {
+        rows.remove(failedRow);
+        analyzeBytes(failedRow.fileName, failedRow.mimeType, failedRow.rawBytes);
+    }
+
+    private static String shortenError(String msg) {
+        if (msg == null || msg.isBlank()) {
+            return "?";
+        }
+        String trimmed = msg.trim();
+        return trimmed.length() > 80 ? trimmed.substring(0, 77) + "..." : trimmed;
     }
 
     private void configureGrid() {
@@ -381,13 +507,24 @@ public class PhotoReadingImportDialog extends Dialog {
                 .setHeader(getTranslation("energy.photo.column.status"))
                 .setWidth("145px")
                 .setFlexGrow(0);
-        grid.addComponentColumn(row -> GridActionButton.createDanger(VaadinIcon.TRASH,
-                getTranslation("energy.photo.action.remove"),
-                event -> {
-                    rows.remove(row);
-                    refreshGrid();
-                }))
-                .setWidth("60px")
+        grid.addComponentColumn(row -> {
+            HorizontalLayout actions = new HorizontalLayout();
+            actions.setPadding(false);
+            actions.setSpacing(false);
+            if (row.value == null) {
+                actions.add(GridActionButton.create(VaadinIcon.REFRESH,
+                        getTranslation("energy.photo.action.retry"),
+                        event -> retryRow(row)));
+            }
+            actions.add(GridActionButton.createDanger(VaadinIcon.TRASH,
+                    getTranslation("energy.photo.action.remove"),
+                    event -> {
+                        rows.remove(row);
+                        refreshGrid();
+                    }));
+            return actions;
+        })
+                .setWidth("96px")
                 .setFlexGrow(0);
     }
 

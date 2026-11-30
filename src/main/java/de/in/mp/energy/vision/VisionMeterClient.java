@@ -17,6 +17,8 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -32,8 +34,11 @@ import de.in.mp.energy.Meter;
 @Service
 public class VisionMeterClient {
 
+    private static final Logger log = LoggerFactory.getLogger(VisionMeterClient.class);
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
+    private static final int MAX_ATTEMPTS = 3;
+    private static final long BASE_RETRY_DELAY_MS = 1500L;
 
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -156,7 +161,7 @@ public class VisionMeterClient {
                 builder.header("Authorization", "Bearer " + apiKey);
             }
 
-            HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = sendWithRetry(builder);
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw new IllegalStateException("Vision API error HTTP " + response.statusCode()
                         + ": " + truncate(response.body()));
@@ -168,6 +173,50 @@ public class VisionMeterClient {
         } catch (IOException exception) {
             throw new IllegalStateException("Vision extraction failed: " + exception.getMessage(), exception);
         }
+    }
+
+    private HttpResponse<String> sendWithRetry(HttpRequest.Builder builder)
+            throws IOException, InterruptedException {
+        HttpRequest request = builder.build();
+        IOException lastIoException = null;
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                int status = response.statusCode();
+                if ((status == 429 || status == 502 || status == 503 || status == 504) && attempt < MAX_ATTEMPTS) {
+                    long delayMs = resolveRetryDelayMs(response, attempt);
+                    log.warn("Vision API returned HTTP {} on attempt {}/{}; retrying in {} ms",
+                            status, attempt, MAX_ATTEMPTS, delayMs);
+                    Thread.sleep(delayMs);
+                    continue;
+                }
+                return response;
+            } catch (IOException ex) {
+                lastIoException = ex;
+                if (attempt < MAX_ATTEMPTS) {
+                    long delayMs = BASE_RETRY_DELAY_MS * attempt;
+                    log.warn("Vision API request failed on attempt {}/{} ({}); retrying in {} ms",
+                            attempt, MAX_ATTEMPTS, ex.getMessage(), delayMs);
+                    Thread.sleep(delayMs);
+                    continue;
+                }
+                throw ex;
+            }
+        }
+        throw lastIoException != null ? lastIoException : new IOException("Vision extraction exhausted retries");
+    }
+
+    private static long resolveRetryDelayMs(HttpResponse<?> response, int attempt) {
+        return response.headers().firstValue("Retry-After")
+                .map(raw -> {
+                    try {
+                        long sec = Long.parseLong(raw.trim());
+                        return Math.min(Math.max(sec, 1L), 10L) * 1000L;
+                    } catch (NumberFormatException ignored) {
+                        return BASE_RETRY_DELAY_MS * attempt;
+                    }
+                })
+                .orElse(BASE_RETRY_DELAY_MS * attempt);
     }
 
     private String buildRequestJson(
@@ -215,6 +264,9 @@ public class VisionMeterClient {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model", config.normalizedModel());
         payload.put("temperature", 0.0);
+        if (config.preset() == VisionPreset.GEMINI || config.preset() == VisionPreset.OPENAI) {
+            payload.put("reasoning_effort", "low");
+        }
         payload.put("response_format", Map.of("type", "json_object"));
         payload.put("messages", List.of(
                 Map.of("role", "system", "content", systemPrompt),

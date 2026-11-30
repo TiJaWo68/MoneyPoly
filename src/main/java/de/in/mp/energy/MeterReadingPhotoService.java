@@ -119,7 +119,7 @@ public class MeterReadingPhotoService {
         }
     }
 
-    static CompressedImage compressImage(byte[] rawBytes, String originalMimeType) {
+    public static CompressedImage compressImage(byte[] rawBytes, String originalMimeType) {
         try {
             int orientation = readExifOrientation(rawBytes);
             BufferedImage source = ImageIO.read(new ByteArrayInputStream(rawBytes));
@@ -259,6 +259,6 @@ public class MeterReadingPhotoService {
         return base.length() > FILE_NAME_MAX_LENGTH ? base.substring(0, FILE_NAME_MAX_LENGTH) : base;
     }
 
-    record CompressedImage(byte[] bytes, String mimeType) {
+    public record CompressedImage(byte[] bytes, String mimeType) {
     }
 }

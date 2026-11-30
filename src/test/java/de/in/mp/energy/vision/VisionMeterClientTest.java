@@ -175,4 +175,34 @@ class VisionMeterClientTest {
         assertThatThrownBy(() -> client.listModels(VisionConfig.disabled()))
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void retriesOnHttp429RateLimitAndSucceeds() throws Exception {
+        HttpClient httpClient = mock(HttpClient.class);
+        HttpResponse<String> rateLimited = mock(HttpResponse.class);
+        HttpResponse<String> ok = mock(HttpResponse.class);
+
+        when(rateLimited.statusCode()).thenReturn(429);
+        when(rateLimited.headers()).thenReturn(
+                java.net.http.HttpHeaders.of(Map.of("Retry-After", List.of("1")), (a, b) -> true));
+        when(ok.statusCode()).thenReturn(200);
+        when(ok.body()).thenReturn("""
+                {"choices":[{"message":{"content":"{\\"readings\\":[{\\"meterId\\":null,\\"readingDate\\":\\"2026-11-30\\",\\"value\\":123.4,\\"unit\\":\\"kWh\\",\\"delta\\":false,\\"confidence\\":0.95,\\"sourceHint\\":\\"retry ok\\"}]}"}}]}
+                """);
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(rateLimited)
+                .thenReturn(ok);
+
+        VisionMeterClient client = new VisionMeterClient(httpClient);
+        VisionConfig config = new VisionConfig(VisionPreset.OPENAI, "https://api.example.com/v1", "gpt-4o-mini", "key");
+
+        List<ExtractedMeterReading> readings = client.extractReadings(
+                config, new byte[] { 1, 2, 3 }, "image/jpeg", LocalDate.of(2026, 11, 30), List.of(), Map.of());
+
+        assertThat(readings).hasSize(1);
+        assertThat(readings.get(0).value()).isEqualByComparingTo("123.4");
+        verify(httpClient, org.mockito.Mockito.times(2))
+                .send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    }
 }
