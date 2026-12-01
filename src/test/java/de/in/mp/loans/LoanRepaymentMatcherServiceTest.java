@@ -127,6 +127,24 @@ class LoanRepaymentMatcherServiceTest {
         verify(repaymentService, never()).record(any());
     }
 
+    @Test
+    void detectsExistingManualRepaymentByDateAndPrincipalAmount() {
+        LoanContract contract = contract("ID4", null, "ID4");
+        CreditTransaction tx = new CreditTransaction(
+                LocalDate.of(2026, 11, 4), new BigDecimal("5000.00"), null, null, "ID4 Tilgung", null);
+
+        when(repaymentRepository.existsByLoanContractIdAndExternalFingerprint(
+                contract.getId(), LoanRepaymentMatcherService.buildFingerprint(tx)))
+                .thenReturn(false);
+        when(repaymentRepository.existsByLoanContractIdAndRepaymentDateAndPrincipalAmount(
+                contract.getId(), LocalDate.of(2026, 11, 4), new BigDecimal("5000.00")))
+                .thenReturn(true);
+
+        assertThat(matcherService.isAlreadyRecorded(contract.getId(), tx)).isTrue();
+        assertThat(matcherService.recordMatchedRepayment(contract, tx, "PDF")).isFalse();
+        verify(repaymentService, never()).record(any());
+    }
+
     private static LoanContract contract(String name, String iban, String purposePattern) {
         LoanContract c = new LoanContract();
         c.setId(UUID.randomUUID());

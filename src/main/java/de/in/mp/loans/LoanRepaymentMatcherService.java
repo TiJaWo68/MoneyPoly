@@ -78,8 +78,14 @@ public class LoanRepaymentMatcherService {
         if (contractId == null || tx == null) {
             return false;
         }
-        return loanRepaymentRepository.existsByLoanContractIdAndExternalFingerprint(
-                contractId, buildFingerprint(tx));
+        if (loanRepaymentRepository.existsByLoanContractIdAndExternalFingerprint(
+                contractId, buildFingerprint(tx))) {
+            return true;
+        }
+        return tx.bookingDate() != null
+                && tx.amount() != null
+                && loanRepaymentRepository.existsByLoanContractIdAndRepaymentDateAndPrincipalAmount(
+                        contractId, tx.bookingDate(), tx.amount().setScale(2, RoundingMode.HALF_UP));
     }
 
     @Transactional
@@ -90,10 +96,10 @@ public class LoanRepaymentMatcherService {
         if (contract.getDebtorIds().isEmpty()) {
             throw new IllegalStateException("Contract '" + contract.getDesignation() + "' has no debtor assigned");
         }
-        String fingerprint = buildFingerprint(tx);
-        if (loanRepaymentRepository.existsByLoanContractIdAndExternalFingerprint(contract.getId(), fingerprint)) {
+        if (isAlreadyRecorded(contract.getId(), tx)) {
             return false;
         }
+        String fingerprint = buildFingerprint(tx);
 
         LoanRepayment repayment = new LoanRepayment();
         repayment.setLoanContractId(contract.getId());

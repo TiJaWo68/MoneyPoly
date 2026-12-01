@@ -1,5 +1,7 @@
 package de.in.mp.loans;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
 
@@ -15,4 +17,7 @@ public interface LoanRepaymentRepository extends JpaRepository<LoanRepayment, UU
     List<LoanRepayment> findAllByOrderByRepaymentDateDesc();
 
     boolean existsByLoanContractIdAndExternalFingerprint(UUID loanContractId, String externalFingerprint);
+
+    boolean existsByLoanContractIdAndRepaymentDateAndPrincipalAmount(
+            UUID loanContractId, LocalDate repaymentDate, BigDecimal principalAmount);
 }

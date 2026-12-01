@@ -264,6 +264,19 @@ public class PrivateLoanView extends VerticalLayout implements HasDynamicTitle {
         historyGrid.addColumn(r -> r.getNotes() == null ? "" : r.getNotes())
                 .setHeader(getTranslation("loans.history.column.notes"))
                 .setAutoWidth(true);
+        if (canModify()) {
+            historyGrid.addComponentColumn(repayment -> de.in.mp.ui.GridActionButton.createDanger(
+                    VaadinIcon.TRASH,
+                    getTranslation("loans.action.delete"),
+                    event -> {
+                        loanRepaymentService.delete(repayment.getId());
+                        historyGrid.setItems(loanRepaymentService.findByContract(contract.getId()));
+                        refresh();
+                    }))
+                    .setFrozenToEnd(true)
+                    .setFlexGrow(0)
+                    .setAutoWidth(true);
+        }
         historyGrid.setItems(loanRepaymentService.findByContract(contract.getId()));
         historyGrid.addThemeVariants(GridVariant.LUMO_ROW_STRIPES, GridVariant.LUMO_COMPACT);
 
