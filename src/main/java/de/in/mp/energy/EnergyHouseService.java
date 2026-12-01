@@ -13,6 +13,7 @@ import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import de.in.mp.admin.DemoSeedService;
 import de.in.mp.security.AppUser;
 import de.in.mp.security.AppUserRepository;
 
@@ -84,7 +85,10 @@ public class EnergyHouseService {
 
     @Transactional(readOnly = true)
     public List<EnergyHouse> findAccessibleHousesForCurrentUser() {
-        List<EnergyHouse> activeHouses = houseRepository.findByActiveTrueOrderByDisplayOrderAscNameAsc();
+        boolean demoEnabled = isDemoAccessEnabled();
+        List<EnergyHouse> activeHouses = houseRepository.findByActiveTrueOrderByDisplayOrderAscNameAsc().stream()
+                .filter(house -> demoEnabled || !isDemoHouse(house))
+                .toList();
         if (isCurrentUserAdmin()) {
             return activeHouses;
         }
@@ -96,6 +100,16 @@ public class EnergyHouseService {
         return activeHouses.stream()
                 .filter(house -> assignments.containsKey(house.getId()))
                 .toList();
+    }
+
+    private boolean isDemoAccessEnabled() {
+        return userRepository.findByUsername(DemoSeedService.DEMO_USERNAME)
+                .filter(AppUser::isEnabled)
+                .isPresent();
+    }
+
+    private static boolean isDemoHouse(EnergyHouse house) {
+        return house != null && DemoSeedService.DEMO_HOUSE_NAME.equalsIgnoreCase(house.getName());
     }
 
     @Transactional(readOnly = true)

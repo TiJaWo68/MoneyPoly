@@ -12,6 +12,7 @@ import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import de.in.mp.admin.DemoSeedService;
 import de.in.mp.loans.LoanContractRepository;
 import de.in.mp.security.AppRole;
 import de.in.mp.security.AppUser;
@@ -128,14 +129,25 @@ public class HouseholdService {
 
     @Transactional(readOnly = true)
     public List<Household> getAccessibleHouseholdsForCurrentUser() {
+        boolean demoEnabled = isDemoAccessEnabled();
         if (isAdmin()) {
-            return findActive();
+            return findActive().stream()
+                    .filter(household -> demoEnabled || !household.isDemo())
+                    .toList();
         }
         return getCurrentHouseholdId()
                 .flatMap(householdRepository::findById)
                 .filter(Household::isActive)
+                .filter(household -> demoEnabled || !household.isDemo())
                 .map(List::of)
                 .orElseGet(List::of);
+    }
+
+    @Transactional(readOnly = true)
+    public boolean isDemoAccessEnabled() {
+        return userRepository.findByUsername(DemoSeedService.DEMO_USERNAME)
+                .filter(AppUser::isEnabled)
+                .isPresent();
     }
 
     @Transactional(readOnly = true)

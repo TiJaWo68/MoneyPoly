@@ -140,6 +140,10 @@ class HouseholdServiceTest {
         hDemo.setDemo(true);
         hDemo.setActive(true);
 
+        AppUser demoUser = new AppUser();
+        demoUser.setUsername("demo");
+        demoUser.setEnabled(true);
+        when(userRepo.findByUsername("demo")).thenReturn(Optional.of(demoUser));
         when(householdRepo.findByActiveTrueOrderByDemoAscNameAsc()).thenReturn(List.of(h1, hDemo));
 
         SecurityContextHolder.getContext().setAuthentication(
@@ -153,6 +157,44 @@ class HouseholdServiceTest {
         assertThat(service.isAdmin()).isTrue();
         assertThat(service.canModifyCurrentHousehold()).isTrue();
         assertThat(service.getAccessibleHouseholdsForCurrentUser()).containsExactly(h1, hDemo);
+    }
+
+    @Test
+    void adminHidesDemoHouseholdsWhenDemoUserMissingOrDisabled() {
+        HouseholdRepository householdRepo = mock(HouseholdRepository.class);
+        AppUserRepository userRepo = mock(AppUserRepository.class);
+        AccountRepository accountRepo = mock(AccountRepository.class);
+        LoanContractRepository loanRepo = mock(LoanContractRepository.class);
+
+        Household h1 = new Household();
+        h1.setId(UUID.randomUUID());
+        h1.setName("Familie");
+        h1.setActive(true);
+
+        Household hDemo = new Household();
+        hDemo.setId(UUID.randomUUID());
+        hDemo.setName("Demo-Familie");
+        hDemo.setDemo(true);
+        hDemo.setActive(true);
+
+        when(householdRepo.findByActiveTrueOrderByDemoAscNameAsc()).thenReturn(List.of(h1, hDemo));
+        when(userRepo.findByUsername("demo")).thenReturn(Optional.empty());
+
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(
+                        "admin",
+                        null,
+                        List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
+
+        HouseholdService service = new HouseholdService(householdRepo, userRepo, accountRepo, loanRepo);
+        assertThat(service.getAccessibleHouseholdsForCurrentUser()).containsExactly(h1);
+
+        AppUser disabledDemo = new AppUser();
+        disabledDemo.setUsername("demo");
+        disabledDemo.setEnabled(false);
+        when(userRepo.findByUsername("demo")).thenReturn(Optional.of(disabledDemo));
+
+        assertThat(service.getAccessibleHouseholdsForCurrentUser()).containsExactly(h1);
     }
 
     @Test

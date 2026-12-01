@@ -131,6 +131,42 @@ class EnergyHouseServiceTest {
         verify(assignmentRepo).saveAll(any());
     }
 
+    @Test
+    void adminHidesDemoHouseWhenDemoUserMissingOrDisabled() {
+        EnergyHouseRepository houseRepo = mock(EnergyHouseRepository.class);
+        AppUserEnergyHouseRepository assignmentRepo = mock(AppUserEnergyHouseRepository.class);
+        AppUserRepository userRepo = mock(AppUserRepository.class);
+        EnergyAssetRepository assetRepo = mock(EnergyAssetRepository.class);
+        MeterRepository meterRepo = mock(MeterRepository.class);
+        EnergyTariffRepository tariffRepo = mock(EnergyTariffRepository.class);
+
+        EnergyHouse realHouse = house(UUID.randomUUID(), "TBS10", 1, true);
+        EnergyHouse demoHouse = house(UUID.randomUUID(), "Demo-Haus", 999, true);
+        when(houseRepo.findByActiveTrueOrderByDisplayOrderAscNameAsc()).thenReturn(List.of(realHouse, demoHouse));
+        when(userRepo.findByUsername("demo")).thenReturn(Optional.empty());
+
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(
+                        "admin", "pw", List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
+
+        EnergyHouseService service = new EnergyHouseService(
+                houseRepo, assignmentRepo, userRepo, assetRepo, meterRepo, tariffRepo);
+
+        assertThat(service.findAccessibleHousesForCurrentUser()).containsExactly(realHouse);
+
+        AppUser disabledDemo = new AppUser();
+        disabledDemo.setUsername("demo");
+        disabledDemo.setEnabled(false);
+        when(userRepo.findByUsername("demo")).thenReturn(Optional.of(disabledDemo));
+        assertThat(service.findAccessibleHousesForCurrentUser()).containsExactly(realHouse);
+
+        AppUser enabledDemo = new AppUser();
+        enabledDemo.setUsername("demo");
+        enabledDemo.setEnabled(true);
+        when(userRepo.findByUsername("demo")).thenReturn(Optional.of(enabledDemo));
+        assertThat(service.findAccessibleHousesForCurrentUser()).containsExactly(realHouse, demoHouse);
+    }
+
     private static EnergyHouse house(UUID id, String name, int order, boolean active) {
         EnergyHouse house = new EnergyHouse();
         house.setId(id);
