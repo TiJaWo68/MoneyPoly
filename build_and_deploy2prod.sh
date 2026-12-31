@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-PROD_HOST="${MONEYPOLY_PROD_HOST:-moneypoly}"
+PROD_HOST="${MONEYPOLY_PROD_HOST:-moneypoly.fritz.box}"
 
 if [[ -n "$(git status --porcelain)" ]]; then
     echo "ERROR: Working tree is not clean. Commit or stash all changes before deploying to production." >&2
