@@ -184,6 +184,54 @@ class MeterReadingServiceTest {
         org.mockito.Mockito.verify(readingRepository, org.mockito.Mockito.never()).delete(reading2);
     }
 
+    @Test
+    void authoritativePhotoReadingOverridesDriftedShellyAutoSyncAndRecalibratesOffset() {
+        UUID meterId = UUID.randomUUID();
+        Meter export = meter(meterId, "Strom Einspeisung", MeterType.GRID_EXPORT, null);
+        export.setDataSourceId(UUID.randomUUID());
+        export.setSourceOffset(new BigDecimal("6242.999"));
+
+        List<MeterReading> history = new ArrayList<>();
+        when(meterRepository.findById(meterId)).thenReturn(Optional.of(export));
+        when(readingRepository.findByMeterIdOrderByReadingDateAsc(meterId)).thenReturn(history);
+        when(readingRepository.save(any(MeterReading.class))).thenAnswer(inv -> {
+            MeterReading saved = inv.getArgument(0);
+            if (!history.contains(saved)) {
+                history.add(saved);
+            }
+            return saved;
+        });
+
+        service.recordReading(meterId, LocalDate.of(2026, 10, 31), new BigDecimal("25716.000"), "ODS-Import");
+        service.recordReading(meterId, LocalDate.of(2026, 11, 30), new BigDecimal("25793.707"), "Auto-Sync: Shelly Pro 3EM");
+        service.recordReading(meterId, LocalDate.of(2026, 12, 30), new BigDecimal("25867.148"), "Auto-Sync: Shelly Pro 3EM");
+        service.recordReading(meterId, LocalDate.of(2026, 12, 31), new BigDecimal("25869.951"), "Auto-Sync: Shelly Pro 3EM");
+
+        // Plausibility must NOT warn because 25783 >= 25716 (last authoritative reading)
+        assertThat(service.checkPlausibility(meterId, LocalDate.of(2026, 12, 31), new BigDecimal("25783"))).isEmpty();
+
+        // Official calibrated photo reading on 31.12.2026
+        MeterReading saved = service.recordReading(
+                meterId, LocalDate.of(2026, 12, 31), new BigDecimal("25783"), "OBIS 2.8.0 025783 kWh");
+
+        assertThat(saved.getReadingValue()).isEqualByComparingTo("25783.000");
+        assertThat(saved.getNotes()).isEqualTo("OBIS 2.8.0 025783 kWh");
+        // Offset recalibrated: 6242.999 + (25783.000 - 25869.951) = 6156.048
+        assertThat(export.getSourceOffset()).isEqualByComparingTo("6156.048");
+
+        // Intermediate Auto-Sync readings scaled monotonically between 25716 and 25783 (no meter-reset spike!)
+        assertThat(history).hasSize(4);
+        assertThat(history.get(0).getReadingValue()).isEqualByComparingTo("25716.000");
+        assertThat(history.get(1).getReadingValue()).isBetween(new BigDecimal("25716.000"), new BigDecimal("25783.000"));
+        assertThat(history.get(2).getReadingValue()).isBetween(history.get(1).getReadingValue(), new BigDecimal("25783.000"));
+        assertThat(history.get(3).getReadingValue()).isEqualByComparingTo("25783.000");
+
+        BigDecimal totalDelta = history.get(1).getConsumptionDelta()
+                .add(history.get(2).getConsumptionDelta())
+                .add(history.get(3).getConsumptionDelta());
+        assertThat(totalDelta).isEqualByComparingTo("67.000");
+    }
+
     private Meter meter(UUID id, String name, MeterType type, BigDecimal overflowThreshold) {
         Meter meter = new Meter();
         meter.setId(id);

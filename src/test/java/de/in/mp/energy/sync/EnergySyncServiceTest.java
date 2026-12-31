@@ -420,4 +420,39 @@ class EnergySyncServiceTest {
         verify(readingService, never()).recordReading(
                 elroqMeter.getId(), dec31, new BigDecimal("3196.094"), "Auto-Sync: Kathrein Wallbox");
     }
+
+    @Test
+    void doesNotOverwriteAuthoritativeManualOrPhotoReadingOnSameDate() throws Exception {
+        UUID sourceId = UUID.randomUUID();
+        EnergyDataSource shelly = new EnergyDataSource();
+        shelly.setId(sourceId);
+        shelly.setName("Shelly Pro 3EM");
+        shelly.setProvider(EnergyDataSourceProvider.SHELLY_PRO_3EM);
+        shelly.setEnabled(true);
+
+        Meter exportMeter = new Meter();
+        exportMeter.setId(UUID.randomUUID());
+        exportMeter.setName("Strom Einspeisung");
+        exportMeter.setType(MeterType.GRID_EXPORT);
+        exportMeter.setActive(true);
+        exportMeter.setDataSourceId(sourceId);
+        exportMeter.setSourceMetricKey(ShellyPro3EmClient.METRIC_TOTAL_ACT_RET);
+        exportMeter.setSourceOffset(new BigDecimal("6156.048"));
+
+        LocalDate today = LocalDate.of(2026, 12, 31);
+        MeterReading photoReading = new MeterReading();
+        photoReading.setReadingDate(today);
+        photoReading.setReadingValue(new BigDecimal("25783.000"));
+        photoReading.setNotes("OBIS 2.8.0 025783 kWh");
+
+        when(meterRepository.findByDataSourceId(sourceId)).thenReturn(List.of(exportMeter));
+        when(readingService.findByMeter(exportMeter.getId())).thenReturn(List.of(photoReading));
+        when(shellyClient.fetch(shelly)).thenReturn(DeviceSnapshot.ofMetrics(Map.of(
+                ShellyPro3EmClient.METRIC_TOTAL_ACT_RET, new BigDecimal("19627.500"))));
+
+        EnergySyncSummary summary = service.syncSources(List.of(shelly), today);
+
+        assertThat(summary.readingsUpdated()).isZero();
+        verify(readingService, never()).recordReading(any(), any(), any(), any());
+    }
 }

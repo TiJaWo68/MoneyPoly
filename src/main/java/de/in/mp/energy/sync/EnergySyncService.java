@@ -244,6 +244,13 @@ public class EnergySyncService {
             return false;
         }
         List<MeterReading> timeline = readingService.findByMeter(meter.getId());
+        Optional<MeterReading> existingAuthoritativeToday = timeline.stream()
+                .filter(r -> r.getReadingDate().equals(readingDate))
+                .filter(r -> !MeterReadingService.isAutoSyncNote(r.getNotes()))
+                .findFirst();
+        if (existingAuthoritativeToday.isPresent()) {
+            return false;
+        }
         Optional<MeterReading> latestBeforeToday = timeline.stream()
                 .filter(r -> r.getReadingDate().isBefore(readingDate))
                 .reduce((first, second) -> second);

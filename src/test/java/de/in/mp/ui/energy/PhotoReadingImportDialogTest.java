@@ -179,4 +179,59 @@ class PhotoReadingImportDialogTest {
         row.readingDate = LocalDate.of(2026, 10, 15);
         assertThat(dialog.isBelowPrevious(row)).isFalse();
     }
+
+    @Test
+    void allowsPhotoReadingBelowShellyAutoSyncApproximationsWhenAboveLastAuthoritativeReading() {
+        MeterService meterService = mock(MeterService.class);
+        MeterReadingService readingService = mock(MeterReadingService.class);
+        AppSettingService appSettingService = mock(AppSettingService.class);
+        VisionMeterClient visionClient = mock(VisionMeterClient.class);
+
+        Meter export = new Meter();
+        export.setId(UUID.randomUUID());
+        export.setName("Strom Einspeisung");
+        export.setType(MeterType.GRID_EXPORT);
+        export.setUnit("kWh");
+        export.setActive(true);
+
+        MeterReading octAuth = new MeterReading();
+        octAuth.setMeterId(export.getId());
+        octAuth.setReadingDate(LocalDate.of(2026, 10, 31));
+        octAuth.setReadingValue(new BigDecimal("25716.000"));
+        octAuth.setNotes("ODS-Import");
+
+        MeterReading dec30Auto = new MeterReading();
+        dec30Auto.setMeterId(export.getId());
+        dec30Auto.setReadingDate(LocalDate.of(2026, 12, 30));
+        dec30Auto.setReadingValue(new BigDecimal("25867.148"));
+        dec30Auto.setNotes("Auto-Sync: Shelly Pro 3EM");
+
+        MeterReading dec31Auto = new MeterReading();
+        dec31Auto.setMeterId(export.getId());
+        dec31Auto.setReadingDate(LocalDate.of(2026, 12, 31));
+        dec31Auto.setReadingValue(new BigDecimal("25869.951"));
+        dec31Auto.setNotes("Auto-Sync: Shelly Pro 3EM");
+
+        when(meterService.findActive()).thenReturn(List.of(export));
+        when(readingService.findByMeter(export.getId())).thenReturn(List.of(octAuth, dec30Auto, dec31Auto));
+        when(appSettingService.getVisionConfig()).thenReturn(
+                new VisionConfig(VisionPreset.OLLAMA, "http://localhost:11434/v1", "qwen2.5vl:7b", ""));
+
+        LocalDate dec31 = LocalDate.of(2026, 12, 31);
+        when(visionClient.extractReadings(any(), any(), any(), any(), any(), anyMap())).thenReturn(List.of(
+                new ExtractedMeterReading(export.getId(), dec31, new BigDecimal("25783"), "kWh", false, 0.96,
+                        "OBIS 2.8.0 025783 kWh")));
+
+        PhotoReadingImportDialog dialog = new PhotoReadingImportDialog(
+                meterService, readingService, appSettingService, visionClient);
+        dialog.openForImport(() -> {
+        });
+        dialog.analyzeBytes("wemag_280.jpg", "image/jpeg", new byte[] { 1, 2, 3 });
+
+        PhotoReadingImportDialog.ReviewRow row = dialog.getRowsForTest().get(0);
+        assertThat(dialog.isBelowPrevious(row)).isFalse();
+        assertThat(dialog.requestSave()).isTrue();
+        verify(readingService).recordReading(
+                export.getId(), dec31, new BigDecimal("25783"), "OBIS 2.8.0 025783 kWh");
+    }
 }

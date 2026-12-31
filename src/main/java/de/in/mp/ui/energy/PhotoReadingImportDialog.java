@@ -643,9 +643,28 @@ public class PhotoReadingImportDialog extends Dialog {
         if (row.meter == null || row.meter.getOverflowThreshold() != null) {
             return false;
         }
-        BigDecimal prev = previousValueFor(row.meter.getId(), row.readingDate);
+        BigDecimal prev = previousAuthoritativeValueFor(row.meter.getId(), row.readingDate);
         BigDecimal effective = effectiveValue(row);
         return prev != null && effective != null && effective.compareTo(prev) < 0;
+    }
+
+    private BigDecimal previousAuthoritativeValueFor(UUID meterId, LocalDate readingDate) {
+        if (meterId == null) {
+            return null;
+        }
+        List<MeterReading> timeline = timelinesByMeter.get(meterId);
+        if (timeline == null || timeline.isEmpty()) {
+            return null;
+        }
+        BigDecimal previous = null;
+        for (MeterReading entry : timeline) {
+            if (entry.getReadingDate() != null
+                    && (readingDate == null || entry.getReadingDate().isBefore(readingDate))
+                    && !MeterReadingService.isAutoSyncNote(entry.getNotes())) {
+                previous = entry.getReadingValue();
+            }
+        }
+        return previous;
     }
 
     private BigDecimal previousValueFor(UUID meterId, LocalDate readingDate) {
@@ -698,7 +717,7 @@ public class PhotoReadingImportDialog extends Dialog {
             return true;
         }
         ReviewRow first = belowPrevious.get(0);
-        BigDecimal prev = previousValueFor(first.meter.getId(), first.readingDate);
+        BigDecimal prev = previousAuthoritativeValueFor(first.meter.getId(), first.readingDate);
         BigDecimal eff = effectiveValue(first);
         String summary = first.meter.getName() + ": " + eff.toPlainString()
                 + " < " + (prev != null ? prev.stripTrailingZeros().toPlainString() : "");

@@ -21,7 +21,13 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class MeterReadingService {
 
+    public static final String AUTO_SYNC_NOTE_PREFIX = "Auto-Sync:";
     private static final int DELTA_SCALE = 3;
+    private static final int RATIO_SCALE = 12;
+
+    public static boolean isAutoSyncNote(String notes) {
+        return notes != null && notes.trim().startsWith(AUTO_SYNC_NOTE_PREFIX);
+    }
 
     private final MeterReadingRepository readingRepository;
     private final MeterRepository meterRepository;
@@ -56,6 +62,11 @@ public class MeterReadingService {
         List<MeterReading> timeline = new ArrayList<>(
                 readingRepository.findByMeterIdOrderByReadingDateAsc(meterId));
 
+        BigDecimal normalizedValue = readingValue.setScale(DELTA_SCALE, RoundingMode.HALF_UP);
+        if (!isAutoSyncNote(notes)) {
+            reconcileAutoSyncApproximations(meter, timeline, readingDate, normalizedValue);
+        }
+
         MeterReading target = timeline.stream()
                 .filter(existing -> existing.getReadingDate().equals(readingDate))
                 .findFirst()
@@ -67,7 +78,7 @@ public class MeterReadingService {
                     return created;
                 });
 
-        target.setReadingValue(readingValue.setScale(DELTA_SCALE, RoundingMode.HALF_UP));
+        target.setReadingValue(normalizedValue);
         target.setNotes(notes);
 
         recalculateTimelineDeltas(meter, timeline);
@@ -144,7 +155,7 @@ public class MeterReadingService {
 
         MeterReading previous = null;
         for (MeterReading candidate : timeline) {
-            if (candidate.getReadingDate().isBefore(readingDate)) {
+            if (candidate.getReadingDate().isBefore(readingDate) && !isAutoSyncNote(candidate.getNotes())) {
                 previous = candidate;
             }
         }
@@ -181,6 +192,114 @@ public class MeterReadingService {
         }
         // Meter reset / replacement without overflow threshold: treat current reading as delta from 0
         return currentValue.setScale(DELTA_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private void reconcileAutoSyncApproximations(
+            Meter meter,
+            List<MeterReading> timeline,
+            LocalDate readingDate,
+            BigDecimal targetValue) {
+        timeline.sort(Comparator.comparing(MeterReading::getReadingDate));
+
+        MeterReading existingOnDate = timeline.stream()
+                .filter(r -> r.getReadingDate().equals(readingDate))
+                .findFirst()
+                .orElse(null);
+
+        MeterReading prevAuth = null;
+        for (MeterReading r : timeline) {
+            if (r.getReadingDate().isBefore(readingDate) && !isAutoSyncNote(r.getNotes())) {
+                prevAuth = r;
+            }
+        }
+
+        List<MeterReading> precedingAutoSyncs = new ArrayList<>();
+        for (MeterReading r : timeline) {
+            if (r.getReadingDate().isBefore(readingDate)
+                    && (prevAuth == null || r.getReadingDate().isAfter(prevAuth.getReadingDate()))
+                    && isAutoSyncNote(r.getNotes())) {
+                precedingAutoSyncs.add(r);
+            }
+        }
+
+        BigDecimal offsetDelta = null;
+        if (existingOnDate != null && isAutoSyncNote(existingOnDate.getNotes())) {
+            offsetDelta = targetValue.subtract(existingOnDate.getReadingValue());
+        } else if (existingOnDate == null && !precedingAutoSyncs.isEmpty()) {
+            MeterReading lastAuto = precedingAutoSyncs.get(precedingAutoSyncs.size() - 1);
+            if (lastAuto.getReadingValue().compareTo(targetValue) > 0) {
+                offsetDelta = targetValue.subtract(lastAuto.getReadingValue());
+            }
+        }
+
+        if (offsetDelta != null
+                && offsetDelta.signum() != 0
+                && meter.getDataSourceId() != null
+                && meter.getType() != MeterType.WALLBOX_COMPANY
+                && meter.getType() != MeterType.WALLBOX_PRIVATE) {
+            BigDecimal currentOffset = meter.getSourceOffset() != null ? meter.getSourceOffset() : BigDecimal.ZERO;
+            meter.setSourceOffset(currentOffset.add(offsetDelta).setScale(DELTA_SCALE, RoundingMode.HALF_UP));
+            meterRepository.save(meter);
+        }
+
+        if (!precedingAutoSyncs.isEmpty()) {
+            BigDecimal maxApprox = precedingAutoSyncs.stream()
+                    .map(MeterReading::getReadingValue)
+                    .max(Comparator.naturalOrder())
+                    .orElse(targetValue);
+            if (existingOnDate != null
+                    && isAutoSyncNote(existingOnDate.getNotes())
+                    && existingOnDate.getReadingValue().compareTo(maxApprox) > 0) {
+                maxApprox = existingOnDate.getReadingValue();
+            }
+
+            if (maxApprox.compareTo(targetValue) > 0) {
+                if (prevAuth != null && targetValue.compareTo(prevAuth.getReadingValue()) >= 0) {
+                    BigDecimal startVal = prevAuth.getReadingValue();
+                    BigDecimal approxSpan = maxApprox.subtract(startVal);
+                    BigDecimal realSpan = targetValue.subtract(startVal);
+                    for (MeterReading r : precedingAutoSyncs) {
+                        if (approxSpan.signum() <= 0 || r.getReadingValue().compareTo(startVal) <= 0) {
+                            r.setReadingValue(startVal.setScale(DELTA_SCALE, RoundingMode.HALF_UP));
+                        } else {
+                            BigDecimal ratio = r.getReadingValue().subtract(startVal)
+                                    .divide(approxSpan, RATIO_SCALE, RoundingMode.HALF_UP);
+                            BigDecimal scaled = startVal.add(realSpan.multiply(ratio))
+                                    .setScale(DELTA_SCALE, RoundingMode.HALF_UP);
+                            if (scaled.compareTo(startVal) < 0) {
+                                scaled = startVal;
+                            } else if (scaled.compareTo(targetValue) > 0) {
+                                scaled = targetValue;
+                            }
+                            r.setReadingValue(scaled);
+                        }
+                    }
+                } else {
+                    BigDecimal shift = maxApprox.subtract(targetValue);
+                    for (MeterReading r : precedingAutoSyncs) {
+                        BigDecimal shifted = r.getReadingValue().subtract(shift)
+                                .max(BigDecimal.ZERO)
+                                .min(targetValue)
+                                .setScale(DELTA_SCALE, RoundingMode.HALF_UP);
+                        r.setReadingValue(shifted);
+                    }
+                }
+            }
+        }
+
+        if (offsetDelta != null && offsetDelta.signum() != 0) {
+            for (MeterReading r : timeline) {
+                if (r.getReadingDate().isAfter(readingDate)) {
+                    if (!isAutoSyncNote(r.getNotes())) {
+                        break;
+                    }
+                    BigDecimal shifted = r.getReadingValue().add(offsetDelta)
+                            .max(targetValue)
+                            .setScale(DELTA_SCALE, RoundingMode.HALF_UP);
+                    r.setReadingValue(shifted);
+                }
+            }
+        }
     }
 
     private void recalculateTimelineDeltas(Meter meter, List<MeterReading> timeline) {
