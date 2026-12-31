@@ -288,4 +288,136 @@ class EnergySyncServiceTest {
         verify(readingService, org.mockito.Mockito.times(2)).recordReading(
                 privateWallbox.getId(), novEnd, new BigDecimal("532.425"), "Auto-Sync: Kathrein Wallbox");
     }
+
+    @Test
+    void reportsDiagnosticsWhenWallboxHasNoLinkedMetersOrNoMatchingSessions() throws Exception {
+        UUID sourceId = UUID.randomUUID();
+        EnergyDataSource wallbox = new EnergyDataSource();
+        wallbox.setId(sourceId);
+        wallbox.setName("Kathrein Wallbox");
+        wallbox.setProvider(EnergyDataSourceProvider.KATHREIN_WALLBOX);
+
+        when(meterRepository.findByDataSourceId(sourceId)).thenReturn(List.of());
+        when(wallboxClient.fetch(wallbox, null)).thenReturn(new DeviceSnapshot(
+                Map.of(),
+                List.of(new ChargingSession(424L, "04968ADA551390", new BigDecimal("11.500"), LocalDate.of(2026, 12, 20))),
+                Map.of()));
+
+        EnergySyncSummary noMeterSummary = service.syncSources(List.of(wallbox), LocalDate.of(2026, 12, 31));
+        assertThat(noMeterSummary.readingsUpdated()).isZero();
+        assertThat(noMeterSummary.diagnostics()).singleElement().asString()
+                .contains("kein aktiver Zähler");
+
+        Meter wallboxMeter = new Meter();
+        wallboxMeter.setId(UUID.randomUUID());
+        wallboxMeter.setName("Wallbox ID4");
+        wallboxMeter.setType(MeterType.WALLBOX_COMPANY);
+        wallboxMeter.setActive(true);
+        wallboxMeter.setDataSourceId(sourceId);
+        wallboxMeter.setSourceMetricKey("9333A680");
+
+        MeterReading decPrev = new MeterReading();
+        decPrev.setReadingDate(LocalDate.of(2026, 12, 1));
+        decPrev.setReadingValue(new BigDecimal("1000.000"));
+        when(meterRepository.findByDataSourceId(sourceId)).thenReturn(List.of(wallboxMeter));
+        when(readingService.findByMeter(wallboxMeter.getId())).thenReturn(List.of(decPrev));
+
+        EnergySyncSummary mismatchSummary = service.syncSources(List.of(wallbox), LocalDate.of(2026, 12, 31));
+        assertThat(mismatchSummary.readingsUpdated()).isEqualTo(1);
+        verify(readingService).recordReading(
+                wallboxMeter.getId(), LocalDate.of(2026, 12, 31), new BigDecimal("1000.000"), "Auto-Sync: Kathrein Wallbox");
+
+        // Meter without prior reading and non-matching RFID reports diagnostic and updates 0 readings
+        Meter freshMeter = new Meter();
+        freshMeter.setId(UUID.randomUUID());
+        freshMeter.setName("Wallbox Neu");
+        freshMeter.setType(MeterType.WALLBOX_PRIVATE);
+        freshMeter.setActive(true);
+        freshMeter.setDataSourceId(sourceId);
+        freshMeter.setSourceMetricKey("9333A680");
+        when(meterRepository.findByDataSourceId(sourceId)).thenReturn(List.of(freshMeter));
+        when(readingService.findByMeter(freshMeter.getId())).thenReturn(List.of());
+
+        EnergySyncSummary noBaseSummary = service.syncSources(List.of(wallbox), LocalDate.of(2026, 12, 31));
+        assertThat(noBaseSummary.readingsUpdated()).isZero();
+        assertThat(noBaseSummary.diagnostics()).singleElement().asString()
+                .contains("9333A680")
+                .contains("04968ADA551390");
+    }
+
+    @Test
+    void syncsAllThreeWallboxMetersAndDoesNotOverwriteHigherExistingReading() throws Exception {
+        UUID sourceId = UUID.randomUUID();
+        EnergyDataSource wallbox = new EnergyDataSource();
+        wallbox.setId(sourceId);
+        wallbox.setName("Kathrein Wallbox");
+        wallbox.setProvider(EnergyDataSourceProvider.KATHREIN_WALLBOX);
+
+        Meter id7Meter = new Meter();
+        id7Meter.setId(UUID.randomUUID());
+        id7Meter.setName("ID7 weiß");
+        id7Meter.setType(MeterType.WALLBOX_COMPANY);
+        id7Meter.setActive(true);
+        id7Meter.setDataSourceId(sourceId);
+        id7Meter.setSourceMetricKey("040D57DA551391");
+
+        Meter elroqMeter = new Meter();
+        elroqMeter.setId(UUID.randomUUID());
+        elroqMeter.setName("Elroq rot");
+        elroqMeter.setType(MeterType.WALLBOX_PRIVATE);
+        elroqMeter.setActive(true);
+        elroqMeter.setDataSourceId(sourceId);
+        elroqMeter.setSourceMetricKey("04968ADA551390");
+
+        Meter id4Meter = new Meter();
+        id4Meter.setId(UUID.randomUUID());
+        id4Meter.setName("ID4 grün und blau");
+        id4Meter.setType(MeterType.WALLBOX_PRIVATE);
+        id4Meter.setActive(true);
+        id4Meter.setDataSourceId(sourceId);
+        id4Meter.setSourceMetricKey("7E929E80,9333A680");
+
+        LocalDate dec25 = LocalDate.of(2026, 12, 25);
+        LocalDate dec31 = LocalDate.of(2026, 12, 31);
+
+        MeterReading id7Dec25 = new MeterReading();
+        id7Dec25.setReadingDate(dec25);
+        id7Dec25.setReadingValue(new BigDecimal("2732.594"));
+
+        MeterReading elroqDec25 = new MeterReading();
+        elroqDec25.setReadingDate(dec25);
+        elroqDec25.setReadingValue(new BigDecimal("3196.094"));
+        MeterReading elroqDec31Existing = new MeterReading();
+        elroqDec31Existing.setReadingDate(dec31);
+        elroqDec31Existing.setReadingValue(new BigDecimal("3238.754"));
+
+        MeterReading id4Dec25 = new MeterReading();
+        id4Dec25.setReadingDate(dec25);
+        id4Dec25.setReadingValue(new BigDecimal("539.656"));
+
+        when(meterRepository.findByDataSourceId(sourceId)).thenReturn(List.of(id7Meter, elroqMeter, id4Meter));
+        when(readingService.findByMeter(id7Meter.getId())).thenReturn(List.of(id7Dec25));
+        when(readingService.findByMeter(elroqMeter.getId())).thenReturn(List.of(elroqDec25, elroqDec31Existing));
+        when(readingService.findByMeter(id4Meter.getId())).thenReturn(List.of(id4Dec25));
+
+        when(wallboxClient.fetch(wallbox, null)).thenReturn(new DeviceSnapshot(
+                Map.of(),
+                List.of(
+                        new ChargingSession(425L, "040D57DA551391", new BigDecimal("5.400"), LocalDate.of(2026, 12, 28)),
+                        new ChargingSession(426L, "040D57DA551391", new BigDecimal("26.000"), LocalDate.of(2026, 12, 28)),
+                        new ChargingSession(427L, "7E929E80", new BigDecimal("27.200"), LocalDate.of(2026, 12, 29)),
+                        new ChargingSession(428L, "9333A680", new BigDecimal("39.882"), LocalDate.of(2026, 12, 30))),
+                Map.of()));
+
+        EnergySyncSummary summary = service.syncSources(List.of(wallbox), dec31);
+
+        assertThat(summary.readingsUpdated()).isEqualTo(2);
+        verify(readingService).recordReading(
+                id7Meter.getId(), dec31, new BigDecimal("2763.994"), "Auto-Sync: Kathrein Wallbox");
+        verify(readingService).recordReading(
+                id4Meter.getId(), dec31, new BigDecimal("606.738"), "Auto-Sync: Kathrein Wallbox");
+        // Elroq already has 3238.754 on dec31 -> must NOT be overwritten with 3196.094
+        verify(readingService, never()).recordReading(
+                elroqMeter.getId(), dec31, new BigDecimal("3196.094"), "Auto-Sync: Kathrein Wallbox");
+    }
 }

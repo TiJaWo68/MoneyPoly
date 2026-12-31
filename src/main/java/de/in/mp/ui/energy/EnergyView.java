@@ -1175,6 +1175,11 @@ public class EnergyView extends VerticalLayout implements HasDynamicTitle, Befor
                     summary.readingsUpdated(),
                     summary.sourcesChecked()),
                     4000, Notification.Position.BOTTOM_START);
+        } else if (!summary.diagnostics().isEmpty()) {
+            Notification.show(getTranslation(
+                    "energy.sync.no-updates-details",
+                    String.join(" | ", summary.diagnostics())),
+                    7000, Notification.Position.MIDDLE);
         } else {
             Notification.show(getTranslation(
                     "energy.sync.no-updates",

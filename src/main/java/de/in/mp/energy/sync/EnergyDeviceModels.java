@@ -29,6 +29,13 @@ public final class EnergyDeviceModels {
         }
     }
 
-    public record EnergySyncSummary(int sourcesChecked, int readingsUpdated, List<String> errors) {
+    public record EnergySyncSummary(
+            int sourcesChecked,
+            int readingsUpdated,
+            List<String> errors,
+            List<String> diagnostics) {
+        public EnergySyncSummary(int sourcesChecked, int readingsUpdated, List<String> errors) {
+            this(sourcesChecked, readingsUpdated, errors, List.of());
+        }
     }
 }

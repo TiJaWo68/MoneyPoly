@@ -192,6 +192,7 @@ public class EnergySyncService {
         int checked = 0;
         int updated = 0;
         List<String> errors = new ArrayList<>();
+        List<String> diagnostics = new ArrayList<>();
 
         for (EnergyDataSource source : sources) {
             checked++;
@@ -200,15 +201,24 @@ public class EnergySyncService {
                 List<Meter> linkedMeters = meterRepository.findByDataSourceId(source.getId()).stream()
                         .filter(Meter::isActive)
                         .toList();
+                List<String> sourceDiagnostics = new ArrayList<>();
+                if (linkedMeters.isEmpty()) {
+                    sourceDiagnostics.add(source.getName() + ": kein aktiver Zähler mit dieser Datenquelle verknüpft");
+                }
                 int sourceUpdates = 0;
                 for (Meter meter : linkedMeters) {
-                    if (applySnapshotToMeter(source, meter, snapshot, readingDate)) {
+                    if (applySnapshotToMeter(source, meter, snapshot, readingDate, sourceDiagnostics)) {
                         sourceUpdates++;
                         updated++;
                     }
                 }
                 source.setLastSyncedAt(OffsetDateTime.now());
-                source.setLastSyncStatus("OK (" + sourceUpdates + " Zähler aktualisiert)");
+                if (sourceUpdates == 0 && !sourceDiagnostics.isEmpty()) {
+                    diagnostics.addAll(sourceDiagnostics);
+                    source.setLastSyncStatus(truncate("OK (0 Zähler: " + String.join("; ", sourceDiagnostics) + ")", 250));
+                } else {
+                    source.setLastSyncStatus("OK (" + sourceUpdates + " Zähler aktualisiert)");
+                }
                 dataSourceRepository.save(source);
             } catch (Exception exception) {
                 String msg = source.getName() + ": " + exception.getMessage();
@@ -219,13 +229,18 @@ public class EnergySyncService {
                 dataSourceRepository.save(source);
             }
         }
-        return new EnergySyncSummary(checked, updated, errors);
+        return new EnergySyncSummary(checked, updated, errors, diagnostics);
     }
 
     private boolean applySnapshotToMeter(
-            EnergyDataSource source, Meter meter, DeviceSnapshot snapshot, LocalDate readingDate) {
+            EnergyDataSource source,
+            Meter meter,
+            DeviceSnapshot snapshot,
+            LocalDate readingDate,
+            List<String> diagnostics) {
         String metricKey = meter.getSourceMetricKey();
         if (metricKey == null || metricKey.isBlank()) {
+            diagnostics.add(source.getName() + " → " + meter.getName() + ": Quell-Metrik / RFID-Tag fehlt");
             return false;
         }
         List<MeterReading> timeline = readingService.findByMeter(meter.getId());
@@ -253,12 +268,16 @@ public class EnergySyncService {
                         }
                     }
                 }
-                if (addedKwh.signum() <= 0) {
-                    return false;
-                }
                 BigDecimal nextReading = latestBeforeToday.get().getReadingValue()
                         .add(addedKwh)
                         .setScale(3, RoundingMode.HALF_UP);
+                Optional<MeterReading> existingOnDate = timeline.stream()
+                        .filter(r -> r.getReadingDate().equals(readingDate))
+                        .findFirst();
+                if (existingOnDate.isPresent()
+                        && existingOnDate.get().getReadingValue().compareTo(nextReading) > 0) {
+                    return false;
+                }
                 readingService.recordReading(meter.getId(), readingDate, nextReading, "Auto-Sync: " + source.getName());
                 if (maxRemoteId > (meter.getLastRemoteId() != null ? meter.getLastRemoteId() : 0L)) {
                     meter.setLastRemoteId(maxRemoteId);
@@ -280,6 +299,9 @@ public class EnergySyncService {
                 }
             }
             if (maxRemoteId <= minRemoteId || addedKwh.signum() <= 0) {
+                diagnostics.add(buildWallboxDiagnostic(
+                        source, meter, snapshot, allowedTags,
+                        "keine Sessions > Remote-ID " + minRemoteId));
                 return false;
             }
             BigDecimal currentBase = timeline.isEmpty()
@@ -294,6 +316,7 @@ public class EnergySyncService {
 
         BigDecimal rawKwh = snapshot.absoluteKwhByMetric().get(metricKey.trim());
         if (rawKwh == null) {
+            diagnostics.add(source.getName() + " → " + meter.getName() + ": Metrik '" + metricKey + "' nicht geliefert");
             return false;
         }
         BigDecimal offset = meter.getSourceOffset() != null ? meter.getSourceOffset() : BigDecimal.ZERO;
@@ -327,6 +350,24 @@ public class EnergySyncService {
             throw new IllegalStateException("MONEYPOLY_CRYPTO_KEY is not configured");
         }
         return cryptoService.decrypt(source.getSecretEncrypted());
+    }
+
+    private static String buildWallboxDiagnostic(
+            EnergyDataSource source,
+            Meter meter,
+            DeviceSnapshot snapshot,
+            Set<String> allowedTags,
+            String reason) {
+        String seenTags = snapshot.sessions().stream()
+                .map(ChargingSession::userTag)
+                .filter(t -> t != null && !t.isBlank())
+                .map(t -> t.trim().toUpperCase(java.util.Locale.ROOT))
+                .distinct()
+                .collect(Collectors.joining(", "));
+        return source.getName() + " → " + meter.getName() + ": " + reason
+                + " für RFID " + allowedTags
+                + " (" + snapshot.sessions().size() + " Sessions geladen"
+                + (seenTags.isBlank() ? "" : ", gefundene RFID: " + seenTags) + ")";
     }
 
     private static Set<String> parseRfidTags(String metricKey) {

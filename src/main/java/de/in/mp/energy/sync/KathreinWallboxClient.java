@@ -13,6 +13,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -28,6 +30,7 @@ import de.in.mp.energy.sync.EnergyDeviceModels.DeviceSnapshot;
 @Component
 public class KathreinWallboxClient {
 
+    private static final Logger log = LoggerFactory.getLogger(KathreinWallboxClient.class);
     private static final BigDecimal WH_PER_KWH = new BigDecimal("1000");
     private static final int MAX_PAGES = 20;
     private static final DateTimeFormatter WALLBOX_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -53,6 +56,8 @@ public class KathreinWallboxClient {
         String loginBody = httpHelper.get(loginUrl, source.isTrustSelfSigned());
         String token = parseLoginToken(loginBody);
 
+        resetStatisticFilterQuietly(base, token, source.isTrustSelfSigned());
+
         List<ChargingSession> allSessions = new ArrayList<>();
         int totalPages = 1;
         for (int page = 0; page < totalPages && page < MAX_PAGES; page++) {
@@ -61,11 +66,15 @@ public class KathreinWallboxClient {
                     + "&index=" + page;
             String statBody = httpHelper.get(statUrl, source.isTrustSelfSigned());
             PageResult parsed = parseStatisticPage(statBody);
+            log.debug("Kathrein wallbox page {}/{}: {} parsed sessions",
+                    page, parsed.totalPages(), parsed.sessions().size());
             allSessions.addAll(parsed.sessions());
             totalPages = Math.max(1, parsed.totalPages());
         }
 
         Map<String, String> tagLabels = fetchPairingLabelsQuietly(base, token, source.isTrustSelfSigned());
+        log.debug("Kathrein wallbox fetch complete: {} total sessions, {} tagLabels",
+                allSessions.size(), tagLabels.size());
         return new DeviceSnapshot(Map.of(), List.copyOf(allSessions), tagLabels);
     }
 
@@ -91,14 +100,20 @@ public class KathreinWallboxClient {
         List<ChargingSession> sessions = new ArrayList<>();
         JsonNode rows = root.path("tbl_remote_statistic");
         if (rows.isArray()) {
+            log.debug("Kathrein statistic page: table_pages={}, raw rows={}", totalPages, rows.size());
             for (JsonNode row : rows) {
                 String status = row.path("status").asText("");
-                if (!"loading_done".equalsIgnoreCase(status)) {
-                    continue;
-                }
                 long remoteId = row.path("remoteId").asLong(-1);
                 String userTag = row.path("user").asText("").trim();
+                if (!"loading_done".equalsIgnoreCase(status)) {
+                    log.debug("Kathrein skipped row remoteId={}, status='{}', user='{}', start='{}', stop='{}', energy={}",
+                            remoteId, status, userTag, row.path("start").asText(""), row.path("stop").asText(""),
+                            row.path("energy").asText("null"));
+                    continue;
+                }
                 if (remoteId <= 0 || userTag.isBlank() || !row.hasNonNull("energy")) {
+                    log.debug("Kathrein skipped incomplete row remoteId={}, user='{}', hasEnergy={}",
+                            remoteId, userTag, row.hasNonNull("energy"));
                     continue;
                 }
                 BigDecimal kwh = row.get("energy").decimalValue().divide(WH_PER_KWH, 3, RoundingMode.HALF_UP);
@@ -106,10 +121,30 @@ public class KathreinWallboxClient {
                 if (stopDate == null) {
                     stopDate = parseSessionDate(row.path("start").asText(""));
                 }
+                log.debug("Kathrein session remoteId={}, user='{}', kwh={}, stopDate={}",
+                        remoteId, userTag, kwh, stopDate);
                 sessions.add(new ChargingSession(remoteId, userTag, kwh, stopDate));
             }
         }
         return new PageResult(totalPages, sessions);
+    }
+
+    private void resetStatisticFilterQuietly(String base, String token, boolean trustSelfSigned) {
+        String encodedToken = URLEncoder.encode(token, StandardCharsets.UTF_8);
+        for (String clientParam : List.of("all", "-1")) {
+            try {
+                String resetUrl = base + "/wallbox/info.php?action=load_remote_statistic&user=" + encodedToken
+                        + "&client=" + clientParam + "&start=-1&end=-1&token=-1&group=-1";
+                String body = httpHelper.get(resetUrl, trustSelfSigned);
+                JsonNode root = objectMapper.readTree(body);
+                if ("ok".equalsIgnoreCase(root.path("status").asText())) {
+                    log.debug("Kathrein statistic filter reset via client={}", clientParam);
+                    return;
+                }
+            } catch (Exception ex) {
+                log.debug("Kathrein statistic filter reset failed for client={}: {}", clientParam, ex.getMessage());
+            }
+        }
     }
 
     private Map<String, String> fetchPairingLabelsQuietly(String base, String token, boolean trustSelfSigned) {
